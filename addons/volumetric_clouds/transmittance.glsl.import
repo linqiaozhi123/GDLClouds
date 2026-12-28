@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://bdkf7ydkuoaqs"
+path="res://.godot/imported/transmittance.glsl-1ed3aed08aa6fea7ea4c63b59e38bfe7.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/transmittance.glsl"
+dest_files=["res://.godot/imported/transmittance.glsl-1ed3aed08aa6fea7ea4c63b59e38bfe7.res"]
+
+[params]
+

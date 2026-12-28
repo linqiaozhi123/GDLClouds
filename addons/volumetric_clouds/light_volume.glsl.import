@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://iynxhi8e6omq"
+path="res://.godot/imported/light_volume.glsl-dfdb57fc74c2f3219cd7b6166f03ca56.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/light_volume.glsl"
+dest_files=["res://.godot/imported/light_volume.glsl-dfdb57fc74c2f3219cd7b6166f03ca56.res"]
+
+[params]
+

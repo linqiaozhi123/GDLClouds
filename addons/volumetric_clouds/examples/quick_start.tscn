@@ -1,0 +1,110 @@
+[gd_scene load_steps=10 format=3]
+
+[ext_resource type="Script" path="res://addons/volumetric_clouds/clouds.gd" id="1_clouds"]
+[ext_resource type="Script" path="res://addons/volumetric_clouds/examples/quick_start.gd" id="2_example"]
+
+[ext_resource type="Script" uid="uid://bufx26hb1bcbb" path="res://addons/volumetric_clouds/moon.gd" id="5_moon"]
+
+[sub_resource type="Resource" id="Moon"]
+script = ExtResource("5_moon")
+positioning = 1
+phase = 1
+
+[sub_resource type="Environment" id="Atmosphere"]
+background_mode = 1
+background_color = Color(0.21, 0.44, 0.68, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.65, 0.8, 0.95, 1)
+ambient_light_energy = 0.65
+reflected_light_source = 2
+tonemap_mode = 3
+tonemap_white = 6.0
+glow_enabled = true
+glow_intensity = 0.45
+glow_blend_mode = 0
+glow_hdr_threshold = 1.5
+adjustment_enabled = true
+adjustment_contrast = 1.06
+adjustment_saturation = 1.12
+
+[sub_resource type="StandardMaterial3D" id="Water"]
+albedo_color = Color(0.12, 0.25, 0.34, 1)
+metallic_specular = 0.18
+roughness = 0.37
+
+[sub_resource type="PlaneMesh" id="Surface"]
+material = SubResource("Water")
+size = Vector2(80000, 80000)
+
+[sub_resource type="SystemFont" id="Caption"]
+font_names = PackedStringArray("Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC")
+
+[sub_resource type="StyleBoxFlat" id="Backdrop"]
+content_margin_left = 16.0
+content_margin_top = 9.0
+content_margin_right = 16.0
+content_margin_bottom = 9.0
+bg_color = Color(0.027, 0.085, 0.152, 0.76)
+corner_radius_top_left = 10
+corner_radius_top_right = 10
+corner_radius_bottom_right = 10
+corner_radius_bottom_left = 10
+
+[node name="CloudExample" type="Node3D"]
+script = ExtResource("2_example")
+
+[node name="Camera3D" type="Camera3D" parent="."]
+position = Vector3(0, 260, 0)
+rotation_degrees = Vector3(19, 0, 0)
+current = true
+fov = 58.0
+near = 1.0
+far = 75000.0
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+rotation_degrees = Vector3(-24, 146, 0)
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Atmosphere")
+
+[node name="VolumetricClouds" type="Node" parent="." node_paths=PackedStringArray("camera", "sunlight")]
+script = ExtResource("1_clouds")
+camera = NodePath("../Camera3D")
+coverage = 0.31
+cloud_type = 0.577
+extinction = 6.1
+erosion = 0.72
+thickness = 3410.0
+cloud_scale = 1.07
+cirrus = 0.25
+altocumulus = 0.204
+ac_pattern = 4
+ac_base = 4400.0
+ac_scale = 2.16
+ac_extinction = 14.9
+sunlight = NodePath("../Sun")
+drive_sun = true
+moons = Array[ExtResource("5_moon")]([SubResource("Moon")])
+moonlight_strength = 0.16
+sea_reflection = true
+
+[node name="Lake" type="MeshInstance3D" parent="."]
+mesh = SubResource("Surface")
+cast_shadow = 0
+
+[node name="Help" type="CanvasLayer" parent="."]
+
+[node name="Hint" type="Label" parent="Help"]
+anchors_preset = 7
+anchor_left = 0.5
+anchor_top = 1.0
+anchor_right = 0.5
+anchor_bottom = 1.0
+offset_top = -24.0
+offset_bottom = -24.0
+grow_horizontal = 2
+grow_vertical = 0
+theme_override_fonts/font = SubResource("Caption")
+theme_override_font_sizes/font_size = 15
+theme_override_styles/normal = SubResource("Backdrop")
+horizontal_alignment = 1

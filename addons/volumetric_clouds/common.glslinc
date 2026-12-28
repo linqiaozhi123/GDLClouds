@@ -1,0 +1,602 @@
+// All distances in this shader are in km. Godot transforms use metres.
+#ifdef BAKE_ENVELOPE
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+#else
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#endif
+layout(set=0, binding=0, std140) uniform Frame {
+    vec4 origin;   // xyz, near plane
+    vec4 right;    // xyz, horizontal tan(half fov)
+    vec4 up;       // xyz, vertical tan(half fov)
+    vec4 front;    // xyz, far plane
+    vec4 last_origin; // adjusted for wind advection, w = history weight
+    vec4 last_right;
+    vec4 last_up;
+    vec4 last_front;
+    vec4 sun;      // xyz direction to sun, w = optional sea reflection
+    vec4 wind;     // xy horizontal offset, zw map origin
+    vec4 cloud;    // coverage, type, extinction, erosion
+    vec4 layer;    // floor, thickness, scale, cirrus
+    vec4 optics;   // haze, shadow opacity, storm, brightness
+    vec4 quality;  // steps, light samples, max distance, history phase
+    vec4 options;  // retain background, aerial perspective, night exposure, disc count
+    vec4 stars;    // density, intensity, galaxy, scintillation
+    vec4 clockData; // sin/cos latitude, local sidereal angle, elapsed seconds
+    vec4 moonlight; // dominant satellite direction and irradiance
+    vec4 bodies[12]; // direction + sin(radius), radiance + day opacity, light + roll
+    vec4 reflectors[4]; // phase integral, earthshine, lunar surface, fraction
+    vec4 corona; // solar/lunar diffraction, droplet radius in microns, cloud forward scatter
+    vec4 moonTint; // attenuated chromaticity, surface moonlight gain
+    vec4 ac;          // base km, depth km, coverage, extinction / km
+    vec4 stratus;     // altostratus, same units
+    vec4 midMotion;   // Ac and As scales, Ac and As wind multipliers
+    vec4 acShape;     // pattern index, wind unit vector, inverse aerosol scale height / km
+    vec4 midWind;     // integrated horizontal displacement of Ac.xy, As.zw
+    vec4 solarTint;   // linear solar RGB, relative cloud diffusion strength
+    vec4 windStep;    // xy low wind delta, z use light volume, w its span in km
+    vec4 resolve;     // x linear view exposure (0 bypasses shoulder), y sharpness, z near tower detail
+    vec4 airModel;    // spherical daylight, sky energy, Rayleigh density, Mie asymmetry
+} f;
+
+layout(set=0, binding=1) uniform sampler3D shapeTex;
+layout(set=0, binding=2) uniform sampler3D detailTex;
+layout(set=0, binding=3) uniform sampler2D weatherTex;
+
+#define SUN f.sun.xyz
+#define CAM f.origin.xyz
+#define WIND f.wind.xy
+#define BASE f.layer.x
+#define HEIGHT f.layer.y
+#define SCALE f.layer.z
+#define STORM f.optics.z
+#define HAZE f.optics.x
+const float RADIUS = 6371.0;
+const float FAR = 1000.;
+const float SHADOW_SPAN = 32.;
+const float OUTER_SPAN = 192.;
+vec3 directSource() {
+    return SUN.y<-.093 ? f.moonlight.xyz : SUN;
+}
+float lunarLight() {
+    return (1.-smoothstep(-.24,-.093,SUN.y))*clamp(f.moonlight.w,0.,1.);
+}
+bool litColumns() {
+    // The surface moonlight switch does not disable the moon inside the sky.
+    return SUN.y>.015 || (lunarLight()>0. && f.moonlight.y>.015);
+}
+float projectedLight() {
+    float moon=lunarLight();
+    return max(smoothstep(.015,.125,SUN.y),moon*smoothstep(0.,.10,f.moonTint.w));
+}
+// Keep the projection and the integration on the same curved layer even
+// when the light grazes it. Use a common tangent below the shadow cutoff.
+float layerDistance(vec3 p,vec3 dir,float rise) {
+    float slope=max(.055,dir.y+dot(p.xz,dir.xz)/RADIUS);
+    float curve=dot(dir.xz,dir.xz)/RADIUS;
+    return 2.*rise/(slope+sqrt(max(.0001,slope*slope+2.*curve*rise)));
+}
+vec2 shadowCenter() {
+    vec3 source=directSource();
+    vec2 c = CAM.xz + source.xz * (.5*BASE/max(.075,source.y));
+    return floor(c*16.)/16.;
+}
+vec2 outerCenter() {
+    // Snap to a far texel, independent of movement in the near cascade.
+    return floor(shadowCenter()*(256./OUTER_SPAN))*(OUTER_SPAN/256.);
+}
+float sat(float x) { return clamp(x, 0., 1.); }
+float sqr(float x) { return x*x; }
+
+vec3 ray(vec2 uv) {
+    vec2 xy = (uv*2.0-1.0) * vec2(f.right.w, -f.up.w);
+    return normalize(f.front.xyz + f.right.xyz*xy.x + f.up.xyz*xy.y);
+}
+float linearDistance(float z, vec3 d) {
+    return f.origin.w*f.front.w / mix(f.origin.w, f.front.w, z) / dot(f.front.xyz,d);
+}
+
+// Use a local tangent frame. Avoid subtracting two Earth radii in the density loop.
+float altitude(vec3 p) {
+    return p.y + dot(p.xz,p.xz) * (0.5/RADIUS);
+}
+vec2 sphere(vec3 o, vec3 d, float h) {
+    float b = dot(o,d) + RADIUS*d.y;
+    float c = dot(o.xz,o.xz) + (o.y-h)*(o.y+h+2.0*RADIUS);
+    float disc = b*b-c;
+    if (disc < 0.) return vec2(FAR,-FAR);
+    float delta = sqrt(disc);
+    return vec2(-b-delta, -b+delta);
+}
+vec2 shell(vec3 o, vec3 d,vec2 bounds) {
+    vec2 top = sphere(o,d,bounds.x+bounds.y);
+    vec2 bottom = sphere(o,d,bounds.x);
+    float start = max(top.x,0.);
+    float end = min(top.y,f.quality.z);
+    if (bottom.x > 0.) end = min(end,bottom.x);
+    else if (bottom.y > 0.) start = max(start,bottom.y);
+    vec2 ground = sphere(o,d,0.);
+    if (ground.x > 0.) end = min(end,ground.x);
+    return vec2(start,end);
+}
+
+// Common sky illumination for the atmosphere, distant terrain and cloud scattering.
+float daylight() { return smoothstep(-0.135,0.09,SUN.y); }
+float noon() { return smoothstep(-0.015,0.42,SUN.y); }
+// The low sun illuminates the underside of elevated decks for a few degrees
+// around sunrise and sunset. No preset or camera direction is assumed.
+float afterglow() {
+    return smoothstep(-.092,-.021,SUN.y)*(1.-smoothstep(.005,.087,SUN.y));
+}
+vec3 sunColor() {
+    return f.solarTint.rgb;
+}
+// A low solar beam loses colour contrast along the way to an observer in
+// humid air. A dry, clear path preserves a much more saturated afterglow.
+float clearTwilight() {
+    return 1.-smoothstep(.48,.88,HAZE);
+}
+
+// Two-point Gauss integration through the molecular and boundary layers.
+// At both quadrature nodes u*(1-u) = 1/6, so one curvature correction suffices.
+// Use world altitudes: flying above the haze and looking down also works.
+float airTransmission(float t,float height,float vertical) {
+    float h0=altitude(CAM);
+    vec2 h=mix(vec2(h0),vec2(height),vec2(.211324865,.788675135));
+    h=max(vec2(0.),h-t*t*(1.-vertical*vertical)/(12.*RADIUS));
+    vec2 density=.5*(exp(-h.x*vec2(.125,f.acShape.w))+exp(-h.y*vec2(.125,f.acShape.w)));
+    return exp(-t*dot(density,vec2(.0095,(.048+.028*STORM)*HAZE)));
+}
+
+// Two quadrature results written by the shadow pass, outside the cascades.
+const ivec2 DOME_PROBE=ivec2(512,256);
+const ivec2 RIM_PROBE=ivec2(513,256);
+const float COLUMN_SPAN=48.;
+const float COLUMN_SIZE=254.;
+vec2 columnCenter() {
+    float pitch=COLUMN_SPAN/COLUMN_SIZE;
+    return floor(CAM.xz/pitch)*pitch;
+}
+float luminance(vec3 L) {
+    return dot(L,vec3(.2126,.7152,.0722));
+}
+// Light added along the viewing path, distinct from the cloud source.
+// Use the same hemisphere as the clouds and the ray's actual sky radiance.
+vec3 pathRadiance(vec3 air,vec3 d,vec3 dome,vec3 rim) {
+    float grazing=1.-smoothstep(.105,.4,SUN.y);
+    float forward=exp(6.*(dot(d,SUN)-1.));
+    float dusk=afterglow()*clearTwilight();
+    vec3 diffuse=mix(dome,rim,.32+.19*sat(HAZE*.5));
+    float local=(.44+.52*grazing)*exp(-max(0.,d.y)*1.65);
+    float beam=(.10+.10*forward)*(1.-.86*dusk);
+    vec3 light=mix(diffuse,air,beam)*(1.-.69*dusk)*mix(1.,.78,grazing);
+    return mix(air,light,local);
+}
+
+vec3 classicSky(vec3 d) {
+    float mu = dot(d,SUN);
+    float day = daylight();
+    float high = noon();
+    float height=max(0.,altitude(CAM));
+    float y = max(0., d.y + dot(CAM.xz,d.xz)/RADIUS + sqrt(2.*height/RADIUS));
+    float glow = exp(4.2*(mu-1.));
+    vec3 sky=mix(vec3(.013,.048,.145),vec3(.061,.21,.39),exp(-y*2.6));
+    sky=mix(sky,vec3(.60,.79,.886),exp(-y*6.5/HAZE));
+    sky+=glow*vec3(.16,.17,.19)*exp(-2.9*y)+sunColor()*exp(22.*(mu-1.))*.082;
+    float rim=afterglow();
+    if (high<1.) {
+        // A cool dome, a pale band of long-path sunlight, and the shadowed
+        // boundary layer below it. All follow the horizon, not the screen.
+        float airMass=clamp(.36+.69*HAZE,.55,1.62);
+        float nearGround=exp(-height*f.acShape.w);
+        float forward=exp(3.8*(mu-1.));
+        float clear=clearTwilight();
+        float blue=exp(-y*3.8/airMass);
+        vec3 dome=mix(vec3(.015,.122,.264),vec3(.42,.68,.95),blue);
+        dome+=vec3(.066,.043,.023)*smoothstep(.78,1.32,HAZE);
+        vec3 ivory=mix(vec3(.86,.73,.52),vec3(.69,.76,.81),smoothstep(.06,.29,SUN.y));
+        float belt=exp(-sqr(y/(.175*airMass)));
+        dome=mix(dome,ivory,belt);
+        float shadow=exp(-sqr(y/(.042*airMass)))*nearGround;
+        dome=mix(dome,vec3(.35,.40,.49),shadow*(1.-.84*forward));
+        vec3 amber=vec3(.80,.32,.051)*exp(-y*5.5)+vec3(1.38,.32,.022)*exp(-y*27.);
+        dome*=1.-vec3(.14,.55,.91)*forward*exp(-y*2.4);
+        dome+=forward*amber*(.76+.25*rim)+vec3(1.08,.21,.025)*exp(60.*(mu-1.));
+        dome.g+=.039*rim*forward*exp(-sqr((y-.49)*4.))*(1.-clear);
+        dome+=vec3(.028,.008,.038)*rim*(1.-forward)*(1.-clear);
+        dome+=vec3(.122,.07,.0)*rim*(1.-forward)*exp(-sqr((y-.106)*14.));
+        dome+=sunColor()*exp(22.*(mu-1.))*.22;
+        // Shorter scattering paths keep a rich blue over a clear red sunset.
+        dome*=1.-clear*rim*vec3(.48,.34,.14)*(1.-forward);
+        sky=mix(dome,sky,high);
+    }
+    // Below a closed sheet the distant air is mostly lit by diffuse skylight.
+    float overcast=smoothstep(.53,.92,f.stratus.z) * smoothstep(.3,4.,f.stratus.w*f.stratus.y)
+                 * (1.-smoothstep(f.stratus.x,f.stratus.x+f.stratus.y,CAM.y));
+    vec3 grey=vec3(dot(sky,vec3(.24,.64,.12)))*vec3(.92,.93,.94);
+    sky=mix(sky,grey,overcast*.85);
+    sky *= 1. - .21*sat(height/5.);
+    sky = mix(sky, dot(sky,vec3(.25,.65,.1))*vec3(.61,.73,.82),STORM*.86);
+    vec3 twilight = mix(vec3(.009,.017,.060), vec3(.27,.088,.092), exp(-y*6.)*(.26+.74*glow));
+    twilight=mix(twilight,sky*.79,rim);
+    float dusk = smoothstep(-.30,-.055,SUN.y);
+    vec3 night = mix(vec3(.0022,.0048,.015),vec3(.013,.032,.076),exp(-y*3.4));
+    night += vec3(.028,.041,.055)*exp(-y*10./HAZE);
+    night *= f.options.z * (1.-.44*STORM);
+    return mix(mix(night,twilight,dusk),sky,day);
+}
+
+// All lookup tables store values at both endpoints of each axis.
+vec2 tableUV(vec2 q,ivec2 size) {
+    return (clamp(q,0.,1.)*(vec2(size)-1.)+.5)/vec2(size);
+}
+float horizonCos(float h) {
+    return -sqrt(h*(2.*RADIUS+h))/(RADIUS+h);
+}
+
+#ifdef AIR_INTEGRATION
+const float AIR_TOP=80.;
+// Extinction in km^-1. Ozone peaks in the stratosphere, well above haze.
+const vec3 OZONE=vec3(.000650,.001881,.000085);
+vec3 molecules() { return vec3(.005802,.013558,.033100)*f.airModel.z; }
+float aerosol() { return .012*HAZE*HAZE+.0015; }
+vec3 airProfile(float h) {
+    return vec3(exp(-.125*h),exp(-h*f.acShape.w),max(0.,1.-abs(h-25.)/15.));
+}
+vec3 airOpticalDepth(vec3 column) {
+    return molecules()*column.x+aerosol()*column.y+OZONE*column.z;
+}
+float airDistance(float h,float mu) {
+    float b=(RADIUS+h)*mu;
+    float c=(AIR_TOP-h)*(2.*RADIUS+AIR_TOP+h);
+    return sqrt(max(0.,b*b+c))-b;
+}
+float pathHeight(float h,float mu,float t) {
+    // Rationalized radius difference retains metre precision near sea level.
+    float r=RADIUS+h;
+    float a=t*(2.*r*mu+t);
+    return max(0.,h+a/(sqrt(r*r+a)+r));
+}
+#endif
+
+#ifdef SKY_SAMPLING
+layout(set=0,binding=13) uniform sampler2D daylightTex;
+vec3 atmosphere(vec3 d) {
+    // Keep existing astronomical twilight and night art direction. Crossfade
+    // continuously while the solar disk approaches the horizon.
+    float blend=f.airModel.x*smoothstep(-.025,.135,SUN.y);
+    if (blend<=0.) return classicSky(d);
+    float height=clamp(altitude(CAM),0.,79.9);
+    vec3 up=normalize(vec3(CAM.x,RADIUS+CAM.y,CAM.z));
+    float y=clamp(dot(d,up),-1.,1.);
+    float sy=clamp(dot(SUN,up),-1.,1.);
+    float denom=sqrt(max(1.e-10,(1.-y*y)*(1.-sy*sy)));
+    float az=acos(clamp((dot(d,SUN)-y*sy)/denom,-1.,1.));
+    float edge=asin(horizonCos(height));
+    float v=sqrt(sat((asin(y)-edge)/(1.570796327-edge)));
+    vec2 uv=tableUV(vec2(az/3.14159265,v),textureSize(daylightTex,0));
+    vec3 sky=textureLod(daylightTex,uv,0.).rgb*f.airModel.y;
+    // Below the apparent horizon, avoid stretching a bright tangent beam
+    // across the entire lower hemisphere when the world has no terrain.
+    float below=smoothstep(.0,.16,horizonCos(height)-y);
+    vec3 ground=vec3(.22,.31,.39)*mix(.22,1.,smoothstep(-.03,.3,sy))*f.airModel.y;
+    sky=mix(sky,ground,below);
+    float overcast=smoothstep(.53,.92,f.stratus.z)*smoothstep(.3,4.,f.stratus.w*f.stratus.y)
+                  *(1.-smoothstep(f.stratus.x,f.stratus.x+f.stratus.y,height));
+    sky=mix(sky,vec3(luminance(sky))*.93,overcast*.85);
+    sky=mix(sky,luminance(sky)*vec3(.61,.73,.82),STORM*.86);
+    if (blend<1.) sky=mix(classicSky(d),sky,blend);
+    return sky;
+}
+#endif
+
+vec2 weatherUV(vec2 xz) {
+    vec2 st=((xz-WIND)/SCALE + f.wind.zw) / 38.;
+    // Offset adjacent repeats of the cloud map with a slower air mass.
+    // Keep the deformation in advected world space when the camera moves.
+    return st+.056*(textureLod(weatherTex,st*.283+vec2(.41,.73),0.).ga-.5);
+}
+
+// Relative height curves evolve continuously from stratus to towering cumulus.
+// Return signed density before erosion. Negative space can be skipped cheaply.
+float field(vec3 p, float h,float coarse) {
+    vec2 uv = weatherUV(p.xz);
+    vec4 w = textureLod(weatherTex,uv,0.);
+    float type = sat(f.cloud.y + (w.b-.50)*1.25);
+    float crown = .24 + .76*type;
+    float u = h/crown;
+    float profile = smoothstep(.0, .13+.16*type,u) * (1.-smoothstep(.36+.10*type,1.,u));
+    vec3 q = vec3((p.xz-WIND)/SCALE+f.wind.zw, (p.y-BASE)*.82/SCALE+1.73);
+    q.xy -= h*vec2(.45,.09);
+    vec4 n = textureLod(shapeTex,q/9.5,0.);
+    // Frequencies are packed separately. Fade out unresolved Worley octaves
+    // around their mean, so reducing detail does not inflate the cloud body.
+    float macro = dot(n,vec4(.56,.21,.145,.085))-coarse*dot(n.ba-.47,vec2(.076,.085));
+    float coverage = f.cloud.x + dot(w.rg-vec2(.5),vec2(.66,.16));
+    // With strong erosion the drier gaps open up between humid patches.
+    coverage+=.29*smoothstep(.96,1.4,f.cloud.w)*(w.a-.55);
+    float m = macro + (coverage-.5)*.73 - .478;
+    return m - (1.-profile)*.42 - .048*h;
+}
+
+float erosion(vec3 p,float h,float dist,float coarse) {
+    if (coarse>=1.) return .043;
+    vec3 q = vec3((p.xz-WIND*1.14)/SCALE + f.wind.zw, p.y/SCALE - WIND.x*.10);
+    q.xy -= vec2(.32,.08)*h;
+    vec4 n = textureLod(detailTex,q/1.86,0.);
+    float billow = dot(n.rgb,vec3(.48,.30,.22));
+    float small = 0.;
+    if (dist < 22. && f.quality.y >= 5.) {
+        vec3 b = textureLod(detailTex,q.yzx/.46 + .28*n.arg,0.).rgb;
+        small = (dot(b,vec3(.62,.25,.13))-.48) * .47 * (1.-smoothstep(8.,22.,dist));
+    }
+    float d = (0.48-billow) + (n.a-.50)*.22 + small;
+    return mix(max(-.042,d*f.cloud.w*.419 + .049),.043,coarse);
+}
+float broadDensity(vec3 p) {
+    float h = (altitude(p)-BASE)/HEIGHT;
+    if (h <= 0. || h >= 1.) return 0.;
+    return sat((field(p,h,.64)-.043)*5.3);
+}
+
+// The static envelope is periodic. Sample detail separately in moving
+// weather coordinates, keeping the full-frequency silhouette near the eye.
+const vec2 PATCH_SIZE=vec2(9.2,8.1);
+const float PATCH_COUNT=16.;
+vec3 towerCoord(vec2 q,float h) {
+    return vec3((q+vec2(11.,13.8))/(PATCH_COUNT*PATCH_SIZE),(.5+h*15.)/16.);
+}
+#ifdef TOWER_SAMPLING
+layout(set=0,binding=8) uniform sampler3D towerTex;
+float turretDensity(vec2 q,float h,float detail) {
+    float envelope=textureLod(towerTex,towerCoord(q,h),0.).r;
+    if (envelope<=0.) return 0.;
+    q+=vec2(11.,13.8);
+    float growth=smoothstep(.32,.73,f.ac.z)*smoothstep(.55,1.8,f.ac.y);
+    float billow=growth*smoothstep(.09,.45,h);
+    vec3 p=vec3(q-h*vec2(.24,.09),h*2.55);
+    vec4 b=textureLod(shapeTex,p/4.8,0.);
+    float mass=envelope-.52+dot(b-.47,vec4(.10,.37,.18,.11));
+    mass+=billow*dot(b.ba-.46,vec2(.195,.105));
+    float fine=f.resolve.z*growth*smoothstep(.74,1.,detail);
+    float base=.047+.071*(b.r-.5)+growth*(.082*(b.g-.5)+.035*(b.b-.5));
+    if (detail>0. && mass>-.33) {
+        vec4 e=textureLod(detailTex,p/1.14+.063*b.gba,0.);
+        mass+=detail*(1.+.72*billow)*dot(e-.47,vec4(.13,.073,.06,.045));
+        // Moist cells condense a little below their neighbours, while dry
+        // pockets lift the base. Keep the bottom part of the same 3D field.
+        base-=fine*dot(e.rga-.47,vec3(.081,.048,.036));
+        // Advect the small billows with the envelope. Keep the solid core,
+        // coarse shadow projection and distant silhouettes at their base LOD.
+        if (fine>0. && abs(mass-.06)<.18) {
+            vec4 curl=textureLod(detailTex,p.zxy/.317+.18*e.arg,0.);
+            mass+=fine*(1.+.55*billow)*dot(curl-.47,vec4(.103,.059,.034,.036));
+        }
+    }
+    float edge=smoothstep(0.,.26,envelope)*smoothstep(0.,.18,f.ac.z);
+    base=max(.003,base);
+    return sat((mass+.007-.014*fine)*(6.1+3.3*fine))*edge*smoothstep(base,base+.09+.056*growth-.052*fine,h)
+        *(1.-smoothstep(.93,1.,h));
+}
+
+// Middle levels use different humidity, morphology and horizontal wavelengths.
+// The height coordinate stays normalized when the artist changes thickness.
+float acDensity(vec3 p,float h,float detail) {
+    if (h<=0. || h>=1. || f.ac.z<=.001) return 0.;
+    vec2 xz=(p.xz-f.midWind.xy)/f.midMotion.x+f.wind.zw;
+    int mode=int(f.acShape.x);
+    if (mode==4) return turretDensity(xz,h,detail);
+    vec2 q=mat2(.93,.367,-.367,.93)*xz;
+    // Wind shear stretches the top of a small, broken patch downstream.
+    float shear=(mode==3 || mode==1) ? (1.-smoothstep(.25,.48,f.ac.z)) : 0.;
+    q-=shear*vec2(.81,-.31)*(h-.50);
+    if (mode==2) {
+        // The wave normal follows the wind, the long ridges run across it.
+        vec2 dir=f.acShape.yz;
+        q=vec2(dot(xz,vec2(dir.y,-dir.x)),dot(xz,dir));
+    }
+    vec4 w=textureLod(weatherTex,q/27.+vec2(.368,.088),0.);
+    vec2 warp=textureLod(weatherTex,q*.043+vec2(.17,.43),0.).gb-.5;
+    // Long wave crests modulated by wind shear, broken into small cellular puffs.
+    float wave=q.y+.64*warp.y+.28*warp.x+.17*sin(.73*q.x+.31*q.y);
+    if (mode==2) wave=q.y+.33*warp.y+.11*warp.x+.13*sin(.44*q.x+.26*q.y)
+                          +.23*sin(.29*q.x-.54*q.y);
+    float crest=mode==2 ? cos(7.28*wave) : cos(6.12*wave+.36*sin(1.8*q.x));
+    if (mode==1 || mode==3) crest*=.17;
+    float z=h-.47-.24*(w.b-.5)-.084*crest;
+    float humid=(f.ac.z-.56)*.85+.51*(w.r-.5)+.18*(w.g-.5)+.14*crest;
+    if (mode==1) humid-=.034;
+    if (mode==2) {
+        // Dampen the waves at the edges of each humid air mass. A constant
+        // amplitude here would generate parallel stripes across the entire sky.
+        float envelope=smoothstep(.26,.73,.65*w.r+.35*w.b);
+        humid=.84*(f.ac.z-.51)+.64*(w.r-.5)+.24*(w.g-.5)-.027
+             +mix(.035,.21,envelope)*crest;
+    }
+    if (mode==3) humid+=.14;
+    humid+=shear*(.39*(w.a-.5)+.25*(w.r-.5)-.023);
+    if (humid<-.31) return 0.;
+    vec3 cells=vec3(q.x*.90+.084*h,wave*1.09,z*.45)+vec3(.15*warp,1.83);
+    if (mode==1) cells.xy*=1.14;
+    if (mode==2) cells.xy*=vec2(.34,.93);
+    if (mode==3) cells.xy*=.76;
+    vec4 b=textureLod(shapeTex,cells*.43,0.);
+    float cell=dot(b,vec4(.22,.51,.19,.08))-.48;
+    float mass=cell*(mode==2 ? .75 : 1.)+humid-1.27*z*z;
+    if (detail>0. && mass>-.10) {
+        vec4 e=textureLod(detailTex,cells*1.56+.12*b.gba,0.);
+        mass+=detail*dot(e-.5,vec4(.152,.088,.067,.095));
+    }
+    float density=sat((mass+.008)*5.4);
+    if (mode==2) density=sat((mass+.042)*2.1)*smoothstep(-.078,.13,mass);
+    return density*smoothstep(0.,.14,h)*(1.-smoothstep(.8,1.,h))*
+           smoothstep(.0,.17,f.ac.z);
+}
+
+float asDensity(vec3 p,float h,float detail) {
+    if (h<=0. || h>=1. || f.stratus.z<=.001) return 0.;
+    vec2 q=(p.xz-f.midWind.zw)/f.midMotion.y+f.wind.zw;
+    q=mat2(.831,-.556,.556,.831)*q;
+    vec4 w=textureLod(weatherTex,q*.024+vec2(.17,.68),0.);
+    vec2 u=vec2(q.x*.66,q.y*1.42)+1.1*(w.bg-.5);
+    // Broad, continuous stratiform deck. Stretched fine texture follows the
+    // local humidity gradient beneath a softly undulating, diffuse ceiling.
+    float z=h-.52-.25*(w.b-.5);
+    vec4 n=textureLod(shapeTex,vec3(u*.123,z*.29+.83),0.);
+    float water=(f.stratus.z-.48)*.78+dot(w-.5,vec4(.39,.21,.14,.04))
+              +dot(n-.5,vec4(.19,.11,.07,.03));
+    if (detail>0.) {
+        vec4 filaments=textureLod(weatherTex,u*vec2(.067,.19)+.11*n.ga+h*.027,0.);
+        water+=detail*dot(filaments-.5,vec4(.105,.075,.048,.065));
+    }
+    float profile=(1.-smoothstep(.06,.5,abs(z)))*smoothstep(0.,.07,h)*(1.-smoothstep(.92,1.,h));
+    return sat(1.78*water+.12)*profile*smoothstep(0.,.16,f.stratus.z);
+}
+
+#ifdef LIGHT_INTEGRAL
+#define LIGHT_SPAN f.windStep.w
+vec2 lightCenter(float side) {
+    float pitch=LIGHT_SPAN/side;
+    return floor((CAM.xz-f.midWind.xy)/pitch+.5)*pitch+f.midWind.xy;
+}
+const vec3 cone[7] = vec3[](
+    vec3(.36,-.62,.43),vec3(-.70,.35,.12),vec3(.17,.36,-.83),
+    vec3(.67,-.12,.44),vec3(-.27,-.09,-.65),vec3(-.12,.76,.18),vec3(0.));
+float hg(float mu, float g) {
+    float q = 1.+g*g-2.*g*mu;
+    return (1.-g*g)/(q*sqrt(q));
+}
+// Forward light march with an isotropic diffusion estimate. Distances are km,
+// extinction is km^-1. Light sampling runs from receiver to sun (or moon).
+// The two moments encode survival and survival with directional memory.
+// As we move upstream, each new segment attenuates ALL previous deposits.
+// Their difference therefore uses depth measured from the lit boundary,
+// while the Green kernel uses the opposing depth back to the receiver.
+struct LightPath {
+    float tau;
+    vec2 deposits;
+    float previous;
+    float connected;
+};
+
+void scatterStep(inout LightPath path,float rho,float sigmaT,float ds,float r,
+                 float aboveBase,float columnDepth,float lightY) {
+    float sigma=rho*sigmaT;
+    float od=sigma*ds;
+    float slope=path.previous-rho;
+    path.previous=rho;
+    // A separate cloud across clear air can still cast a shadow, but its
+    // internal diffusion field does not continue through the empty gap.
+    path.connected*=exp(-ds*5.*(1.-smoothstep(0.,.14,rho)));
+    if (od<=0.) return;
+    if (f.solarTint.w>0.) {
+        const float albedo=.999;
+        const float memoryLoss=1.-.80;
+        const vec2 rates=vec2(1.-albedo,1.-albedo+memoryLoss);
+        const float diffusionRate=sqrt(3.*(1.-albedo));
+        vec2 halfStep=exp(-.5*od*rates);
+        // A decrease in density along the light ray estimates the lit
+        // component of the outward normal. Broaden the lobe in thick cores.
+        float facing=slope*inversesqrt(slope*slope+sqr(.12+ds*.45));
+        float wrap=sat((facing+.61+.26*lightY)/1.61);
+        float side=mix(.06,1.,wrap*wrap);
+        // Escape near the lower boundary of an optically thick column.
+        // Apply at the SOURCE, leaving light from higher lobes free to reach
+        // the base. A rising ray from beneath the layer can illuminate it.
+        float soft=.045+.38*(1.-exp(-.11*columnDepth));
+        float bottom=1.-exp(-max(0.,aboveBase+.014)/soft);
+        bottom=mix(bottom,1.,smoothstep(.0,.055,-lightY));
+        // Finite source radius regularizes 1/r at the first sample. The
+        // reference extinction sets the scale of this 1D quadrature.
+        float kernel=exp(-diffusionRate*(path.tau+.5*od))/(1.+r*4.);
+        float q=albedo*od*(sigma/12.)*side*bottom*kernel*path.connected;
+        path.deposits=halfStep*(path.deposits*halfStep+q);
+    }
+    path.tau+=od;
+}
+
+LightPath lightDepth(vec3 p,float density,float jitter,vec3 lightDir,float coarse,float column) {
+    LightPath path=LightPath(0.,vec2(0.),density,1.);
+    float stepLen=.045*SCALE;
+    float start=.013;
+    scatterStep(path,density,f.cloud.z,start,start*.5,altitude(p)-BASE,column,lightDir.y);
+    float growth=f.quality.y>6. ? 1.77 : (f.quality.y>5. ? 1.96 : 2.55);
+    for (int i=0;i<int(f.quality.y);i++) {
+        float t=start+(.37+.26*jitter)*stepLen;
+        vec3 test=p+lightDir*t+cone[i]*t*.105;
+        float above=altitude(test)-BASE;
+        if (above>HEIGHT || above<0.) break;
+        float sampleRho;
+        if (i<2 && f.quality.y>=5. && coarse<1.) {
+            float h=above/HEIGHT;
+            sampleRho=sat((field(test,h,coarse)-erosion(test,h,14.,coarse))*5.4);
+        } else sampleRho=broadDensity(test);
+        scatterStep(path,sampleRho,f.cloud.z,stepLen,t,above,column,lightDir.y);
+        start+=stepLen;
+        stepLen*=growth;
+    }
+    return path;
+}
+
+LightPath selfDepth(vec3 p,float rho,vec4 layer,vec3 lightDir,float jitter,bool ac,float detail,float column) {
+    float exitY=lightDir.y>=0. ? layer.x+layer.y : layer.x;
+    float limit=min(abs(exitY-altitude(p))/max(abs(lightDir.y),.07),3.8);
+    LightPath path=LightPath(0.,vec2(0.),rho,1.);
+    bool towers=ac && f.acShape.x>3.5;
+    int count=towers ? int(f.quality.y) : (ac ? (f.quality.y>=5. ? 4 : 3) : 2);
+    float t=min(.009,limit);
+    // Cover the same physical path at each quality. The original four
+    // geometric steps reached only 0.6 km at scale 1, even under a tall core.
+    float stepLen=(limit-t)/float(count);
+    float reach=min(limit,max(.65,3.45*f.midMotion.x));
+    float distScale=(reach-t)/float(count*count*count);
+    scatterStep(path,rho,layer.w,t,.5*t,altitude(p)-layer.x,column,lightDir.y);
+    for (int i=0;i<count;i++) {
+        float k=float(i);
+        float ds=towers ? distScale*(3.*k*(k+1.)+1.) : stepLen;
+        if (ds<=0.) break;
+        float r=t+ds*(.27+.45*jitter);
+        vec3 a=p+(lightDir+.085*cone[i])*r;
+        float above=altitude(a)-layer.x;
+        float h=above/layer.y;
+        float sampleRho=ac ? acDensity(a,h,towers && i<2 ? detail : 0.) : asDensity(a,h,0.);
+        scatterStep(path,sampleRho,layer.w,ds,r,above,column,lightDir.y);
+        t+=ds;
+    }
+    return path;
+}
+
+
+#endif
+#endif
+
+float lowestBase() {
+    float base=f.cloud.x>.001 ? BASE : FAR;
+    if (f.ac.z>.001) base=min(base,f.ac.x);
+    if (f.stratus.z>.001) base=min(base,f.stratus.x);
+    return base;
+}
+
+// 512² near field and 256² far field share a 768 x 512 atlas. Blend
+// optical depths in their overlap, before evaluating direct transmission.
+vec4 lightColumns(sampler2D atlas,vec3 p) {
+    vec3 source=directSource();
+    float rise=BASE-altitude(p);
+    float offset=f.acShape.x>3.5 && f.ac.z>.001 ?
+        layerDistance(p,source,rise) : rise/max(.075,source.y);
+    vec2 proj=p.xz+source.xz*offset;
+    vec2 q=(proj-shadowCenter())/SHADOW_SPAN;
+    float edge=max(abs(q.x),abs(q.y));
+    vec4 columns=vec4(1.,0.,0.,0.);
+    if (edge<.495) columns=textureLod(atlas,(q+.5)*vec2(2./3.,1.),0.);
+    if (edge>.39) {
+        vec2 v=(proj-outerCenter())/OUTER_SPAN;
+        float farEdge=max(abs(v.x),abs(v.y));
+        vec4 broad=vec4(1.,0.,0.,0.);
+        if (farEdge<.495) {
+            vec2 uv=vec2(2./3.,0.)+(v+.5)*vec2(1./3.,.5);
+            broad=mix(textureLod(atlas,uv,0.),broad,smoothstep(.44,.495,farEdge));
+        }
+        columns=mix(columns,broad,smoothstep(.39,.495,edge));
+    }
+    return columns;
+}

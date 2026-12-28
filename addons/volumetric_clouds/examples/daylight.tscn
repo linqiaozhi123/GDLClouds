@@ -1,0 +1,41 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://addons/volumetric_clouds/clouds.gd" id="1_clouds"]
+
+[node name="Daylight" type="Node3D"]
+
+[node name="Camera3D" type="Camera3D" parent="."]
+position = Vector3(0, 260, 1050)
+rotation_degrees = Vector3(19.5, -19, 0)
+fov = 41.0
+far = 90000.0
+current = true
+
+[node name="VolumetricClouds" type="Node" parent="."]
+script = ExtResource("1_clouds")
+quality = 2
+coverage = 0.1
+cloud_type = 0.29
+cloud_base = 740.0
+thickness = 1650.0
+cloud_scale = 1.33
+erosion = 1.15
+extinction = 14.0
+cirrus = 0.18
+map_offset = Vector2(-13700, -12400)
+altocumulus = 0.69
+ac_pattern = 4
+ac_base = 1500.0
+ac_thickness = 2570.0
+ac_scale = 1.21
+ac_extinction = 17.0
+altostratus = 0.33
+as_base = 4930.0
+as_thickness = 1270.0
+as_scale = 1.31
+as_extinction = 5.0
+haze = 0.86
+sun_elevation = 26.0
+sun_azimuth = -61.0
+brightness = 1.82
+wind_speed = 7.0

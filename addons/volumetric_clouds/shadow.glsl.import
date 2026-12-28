@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://co5d37jmmsuw8"
+path="res://.godot/imported/shadow.glsl-2a7805a09220cd71156f609ac56fa5f5.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/shadow.glsl"
+dest_files=["res://.godot/imported/shadow.glsl-2a7805a09220cd71156f609ac56fa5f5.res"]
+
+[params]
+

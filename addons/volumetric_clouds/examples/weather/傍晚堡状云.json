@@ -1,0 +1,38 @@
+{
+	"volumetric_clouds": 2,
+	"weather": {
+		"ac_base": 2000.0,
+		"ac_extinction": 14.0,
+		"ac_pattern": 4,
+		"ac_scale": 1.0,
+		"ac_thickness": 2600.0,
+		"ac_wind": 1.55,
+		"altocumulus": 0.54,
+		"altostratus": 0.47,
+		"as_base": 5550.0,
+		"as_extinction": 3.2,
+		"as_scale": 1.23,
+		"as_thickness": 980.0,
+		"as_wind": 1.9,
+		"brightness": 0.84,
+		"cirrus": 0.02,
+		"cloud_base": 1450.0,
+		"cloud_scale": 0.72,
+		"cloud_type": 0.87,
+		"coverage": 0.0,
+		"erosion": 1.0,
+		"extinction": 15.0,
+		"haze": 0.83,
+		"map_offset": [
+			5900.0,
+			-1300.0
+		],
+		"shadow_strength": 0.56,
+		"storm": 0.0,
+		"sun_azimuth": -110.0,
+		"sun_elevation": 11.0,
+		"thickness": 2650.0,
+		"wind_angle": 17.0,
+		"wind_speed": 10.0
+	}
+}

@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://befva334lc6j0"
+path="res://.godot/imported/sky_view.glsl-f68be37c6dfc764efcdefb01e3fa3334.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/sky_view.glsl"
+dest_files=["res://.godot/imported/sky_view.glsl-f68be37c6dfc764efcdefb01e3fa3334.res"]
+
+[params]
+

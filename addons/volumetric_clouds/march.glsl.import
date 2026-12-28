@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://dc1g2lcoki8in"
+path="res://.godot/imported/march.glsl-48071a9cffbc5a64b8b294bbc12e0301.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/march.glsl"
+dest_files=["res://.godot/imported/march.glsl-48071a9cffbc5a64b8b294bbc12e0301.res"]
+
+[params]
+

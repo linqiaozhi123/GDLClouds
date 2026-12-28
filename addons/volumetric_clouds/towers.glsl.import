@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://i0j3ribcvfyj"
+path="res://.godot/imported/towers.glsl-dfc2f53d073959961376cc9ade10b5b6.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/towers.glsl"
+dest_files=["res://.godot/imported/towers.glsl-dfc2f53d073959961376cc9ade10b5b6.res"]
+
+[params]
+
