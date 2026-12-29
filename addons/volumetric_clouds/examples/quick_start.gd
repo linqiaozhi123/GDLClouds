@@ -98,6 +98,8 @@ func _unhandled_key_input(event: InputEvent) -> void:
 			$Help.visible = not $Help.visible
 		KEY_SPACE:
 			clouds.paused = not clouds.paused
+		KEY_G:
+			clouds.trigger_lightning()
 		_:
 			return
 	_refresh()

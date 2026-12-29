@@ -29,8 +29,8 @@ func _enter_tree() -> void:
 	_exporter = Exporter.new()
 	add_export_plugin(_exporter)
 	_menu = MenuButton.new()
-	_menu.text = "体积云"
-	_menu.tooltip_text = "天穹 · 添加云层、预览和分享天气"
+	_menu.text = "GDLClouds"
+	_menu.tooltip_text = "GDLClouds · 添加云层、预览和分享天气"
 	_menu.icon = EditorInterface.get_editor_theme().get_icon("Environment", "EditorIcons")
 	add_control_to_container(CONTAINER_SPATIAL_EDITOR_MENU, _menu)
 	var popup := _menu.get_popup()
@@ -48,7 +48,7 @@ func _enter_tree() -> void:
 	main_screen_changed.connect(_screen_changed)
 	_dialog = EditorFileDialog.new()
 	_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	_dialog.filters = PackedStringArray(["*.json ; 天穹天气"])
+	_dialog.filters = PackedStringArray(["*.json ; GDLClouds 天气"])
 	_dialog.file_selected.connect(_weather_file)
 	EditorInterface.get_base_control().add_child(_dialog)
 
@@ -243,7 +243,7 @@ func _start_preview(target: Clouds) -> void:
 	_offset = Vector2.ZERO
 	_update_preview(0.)
 	cam.compositor = _editor_compositor
-	_menu.text = "体积云 · 预览中"
+	_menu.text = "GDLClouds · 预览中"
 	set_process(true)
 
 
@@ -261,7 +261,7 @@ func _stop_preview() -> void:
 	_editor_compositor = null
 	_effect = null
 	if is_instance_valid(_menu):
-		_menu.text = "体积云"
+		_menu.text = "GDLClouds"
 
 
 func _update_preview(delta: float) -> void:

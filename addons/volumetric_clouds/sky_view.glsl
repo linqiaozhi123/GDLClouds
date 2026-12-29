@@ -8,8 +8,7 @@ layout(set=0,binding=5) uniform sampler2D beamTex;
 vec3 sunlightAt(float h,float mu) {
     float edge=horizonCos(h);
     if (mu<edge) return vec3(0.);
-    vec2 q=sqrt(vec2(sat((mu-edge)/(1.-edge)),sat(h/AIR_TOP)));
-    return textureLod(beamTex,tableUV(q,textureSize(beamTex,0)),0.).rgb;
+    return textureLod(beamTex,beamUV(h,mu,edge,textureSize(beamTex,0)),0.).rgb;
 }
 
 // Sky-view radiance depends on the view elevation and the azimuth relative

@@ -6,11 +6,13 @@ extends EditorInspectorPlugin
 const CLOUD_NODE := "res://addons/volumetric_clouds/clouds.gd"
 const MOON_RESOURCE := "res://addons/volumetric_clouds/moon.gd"
 const THUMBNAILS := "res://addons/volumetric_clouds/editor/weather.webp"
-const BANK_SIZE := 9
-const BANK_NAMES := ["基础云型", "组合天空", "实景天空"]
+const Picker := preload("res://addons/volumetric_clouds/preset_list.gd")
+const BANK_SIZE := Picker.BANK_SIZE
+const BANK_NAMES := Picker.BANK_NAMES
 const LABELS := {
 	"enabled": "启用云层", "camera": "指定相机", "quality": "运行画质",
 	"preview_quality_limit": "预览画质上限", "cloud_sharpness": "云层锐度",
+	"interleaved_sampling": "静止镜头交错采样",
 	"time_mode": "时间模式", "location": "地点", "latitude": "纬度", "longitude": "经度",
 	"utc_offset": "UTC 时差", "year": "年", "month": "月", "day": "日",
 	"hour": "小时", "minute": "分钟", "time_scale": "时间倍率",
@@ -39,6 +41,7 @@ const LABELS := {
 	"sun_azimuth": "太阳方位角", "haze": "雾霾浓度", "shadow_strength": "云影强度",
 	"haze_height": "薄霾标高",
 	"storm": "风暴强度", "brightness": "受光亮度", "wind_speed": "风速",
+	"distant_clouds": "晴空远云", "lightning_strength": "闪电强度", "lightning_interval": "闪电间隔",
 	"wind_angle": "风向", "paused": "暂停风场", "keep_background": "保留原天空",
 	"aerial_perspective": "距离雾", "sea_reflection": "海平面反射",
 	"auto_scene_fog": "优先使用场景雾",
@@ -101,6 +104,8 @@ func _parse_begin(object: Object) -> void:
 	row.add_child(current)
 
 	var banks: Array[Button] = []
+	var lists := HBoxContainer.new()
+	panel.add_child(lists)
 	var group := HBoxContainer.new()
 	panel.add_child(group)
 	for i in BANK_NAMES.size():
@@ -114,6 +119,15 @@ func _parse_begin(object: Object) -> void:
 		banks.append(tab)
 		group.add_child(tab)
 	group.move_child(banks[1], 0)
+	for option in ["精选", "全部"]:
+		var item := Button.new()
+		item.name = "FeaturedPresets" if option == "精选" else "AllPresets"
+		item.text = option
+		item.toggle_mode = true
+		item.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		item.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		banks.append(item)
+		lists.add_child(item)
 	var grid := GridContainer.new()
 	grid.columns = 3
 	grid.add_theme_constant_override("h_separation", roundi(3 * scale))
@@ -141,11 +155,11 @@ func _parse_begin(object: Object) -> void:
 	for i in banks.size():
 		banks[i].pressed.connect(_show_bank.bind(object, i, banks, buttons))
 	var selected: int = object.call("get_preset_index")
-	_show_bank(object, floori(float(selected) / BANK_SIZE) if selected >= 0 else 1, banks, buttons)
+	_show_bank(object, Picker.page_for(selected, true), banks, buttons)
 
 	var actions := HFlowContainer.new()
 	panel.add_child(actions)
-	_shortcut(actions, object, "ClearSky", "晴空", "关闭各层云，保留太阳和时间。Ctrl + Z 恢复。")
+	_shortcut(actions, object, "ClearSky", "晴空", "仅在远处保留零星云朵。将晴空远云调至 0 可获得无云天空。Ctrl + Z 恢复。")
 	_shortcut(actions, object, "FewClouds", "少云", "只留零星积云和薄卷云。Ctrl + Z 恢复。")
 	var preview := Button.new()
 	preview.name = "CloudPreview"
@@ -273,10 +287,23 @@ func _show_bank(object: Object, bank: int, tabs: Array[Button], buttons: Array[B
 		return
 	var constants := (object.get_script() as Script).get_script_constant_map()
 	var selected: int = object.call("get_preset_index")
-	for i in tabs.size():
+	if bank == Picker.SELECTED + 1:
+		bank = Picker.page_for(selected, false)
+		for i in BANK_NAMES.size():
+			if tabs[i].button_pressed:
+				bank = i
+				break
+	var featured := bank == Picker.SELECTED
+	tabs[Picker.SELECTED].set_pressed_no_signal(featured)
+	tabs[Picker.SELECTED + 1].set_pressed_no_signal(not featured)
+	tabs[0].get_parent().visible = not featured
+	for i in BANK_NAMES.size():
 		tabs[i].set_pressed_no_signal(i == bank)
+	# Some featured cards reappear in different slots on the full pages.
 	for i in buttons.size():
-		var index := bank * BANK_SIZE + i
+		buttons[i].name = "PresetSlot%d" % i
+	for i in buttons.size():
+		var index := Picker.preset_at(bank, i)
 		var b := buttons[i]
 		b.name = "Weather%d" % index
 		b.set_meta("preset", index)
@@ -300,7 +327,7 @@ func _sync(object: Object, banks: Array[Button], buttons: Array[Button], current
 	# Follow undo and imported presets, but allow browsing any bank without
 	# changing the selected sky or snapping back on the next timer tick.
 	if current.get_meta("previous_preset", selected) != selected and selected >= 0:
-		_show_bank(object, floori(float(selected) / BANK_SIZE), banks, buttons)
+		_show_bank(object, Picker.page_for(selected, banks[Picker.SELECTED].button_pressed), banks, buttons)
 	current.set_meta("previous_preset", selected)
 	current.text = object.get_script().get_script_constant_map()["PRESET_NAMES"][selected] if selected >= 0 else "自定义"
 	if selected < 0 and maxf(object.get("coverage"), object.get("altocumulus")) <= .001 \
@@ -369,7 +396,7 @@ func _commit(object: Object, title: String, values: Dictionary) -> void:
 	if values.is_empty():
 		return
 	var manager := EditorInterface.get_editor_undo_redo()
-	manager.create_action("体积云 · " + title, UndoRedo.MERGE_DISABLE, object)
+	manager.create_action("GDLClouds · " + title, UndoRedo.MERGE_DISABLE, object)
 	for property in values:
 		manager.add_do_property(object, property, values[property])
 		manager.add_undo_property(object, property, object.get(property))

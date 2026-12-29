@@ -20,7 +20,8 @@ void main() {
     vec2 ndc=vec2(dot(p,f.last_right.xyz),-dot(p,f.last_up.xyz))
              / (max(z,1e-5)*vec2(f.last_right.w,f.last_up.w));
     if (z>0. && all(lessThan(abs(ndc),vec2(.9999))) && f.last_origin.w>0.) {
-        vec4 old=textureLod(history,ndc*.5+.5,0.);
+        vec4 previous=textureLod(history,ndc*.5+.5,0.);
+        vec4 old=previous;
         vec4 m=vec4(0.),v=vec4(0.);
         vec4 filtered=vec4(0.);
         vec2 gradient=vec2(0.);
@@ -49,6 +50,10 @@ void main() {
         float diff=max(abs(c.a-old.a)-.65*sigma.w,lightDiff/(.40+luminance(m.rgb)));
         float confidence=f.last_origin.w*(1.-.65*smoothstep(.14,.58,diff));
         c=mix(c,old,confidence);
+        // Limit changes on provisional frames. Only the completed cycle
+        // is fed back into the next cycle.
+        if (f.resolve.w==1.) c=mix(previous,c,.5);
+        if (f.resolve.w<0.) c=mix(previous,c,-f.resolve.w*.125);
     }
     imageStore(resolved,id,c);
 }

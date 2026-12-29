@@ -34,13 +34,19 @@ layout(set=0, binding=0, std140) uniform Frame {
     vec4 midWind;     // integrated horizontal displacement of Ac.xy, As.zw
     vec4 solarTint;   // linear solar RGB, relative cloud diffusion strength
     vec4 windStep;    // xy low wind delta, z use light volume, w its span in km
-    vec4 resolve;     // x linear view exposure (0 bypasses shoulder), y sharpness, z near tower detail
+    vec4 resolve;     // exposure, sharpness, tower detail, phase (0 full, +1..2 parity, -1..8 tile)
     vec4 airModel;    // spherical daylight, sky energy, Rayleigh density, Mie asymmetry
+    vec4 cascades;    // near and far shadow centres, in world km
+    vec4 columns;     // vertical column centre, horizon cosine and elevation
+    vec4 weatherFX;   // distant clouds, flash, channel strength, event seed
+    vec4 strike;      // world-space discharge centre and length in km
+    vec4 strikeAxis;  // horizontal normal fixed at discharge time
 } f;
 
 layout(set=0, binding=1) uniform sampler3D shapeTex;
 layout(set=0, binding=2) uniform sampler3D detailTex;
 layout(set=0, binding=3) uniform sampler2D weatherTex;
+layout(set=0, binding=16) uniform sampler2D regionTex;
 
 #define SUN f.sun.xyz
 #define CAM f.origin.xyz
@@ -76,13 +82,10 @@ float layerDistance(vec3 p,vec3 dir,float rise) {
     return 2.*rise/(slope+sqrt(max(.0001,slope*slope+2.*curve*rise)));
 }
 vec2 shadowCenter() {
-    vec3 source=directSource();
-    vec2 c = CAM.xz + source.xz * (.5*BASE/max(.075,source.y));
-    return floor(c*16.)/16.;
+    return f.cascades.xy;
 }
 vec2 outerCenter() {
-    // Snap to a far texel, independent of movement in the near cascade.
-    return floor(shadowCenter()*(256./OUTER_SPAN))*(OUTER_SPAN/256.);
+    return f.cascades.zw;
 }
 float sat(float x) { return clamp(x, 0., 1.); }
 float sqr(float x) { return x*x; }
@@ -153,8 +156,7 @@ const ivec2 RIM_PROBE=ivec2(513,256);
 const float COLUMN_SPAN=48.;
 const float COLUMN_SIZE=254.;
 vec2 columnCenter() {
-    float pitch=COLUMN_SPAN/COLUMN_SIZE;
-    return floor(CAM.xz/pitch)*pitch;
+    return f.columns.xy;
 }
 float luminance(vec3 L) {
     return dot(L,vec3(.2126,.7152,.0722));
@@ -233,8 +235,11 @@ float horizonCos(float h) {
     return -sqrt(h*(2.*RADIUS+h))/(RADIUS+h);
 }
 
-#ifdef AIR_INTEGRATION
 const float AIR_TOP=80.;
+vec2 beamUV(float h,float mu,float edge,ivec2 size) {
+    return tableUV(sqrt(vec2(sat((mu-edge)/(1.-edge)),sat(h/AIR_TOP))),size);
+}
+#ifdef AIR_INTEGRATION
 // Extinction in km^-1. Ozone peaks in the stratosphere, well above haze.
 const vec3 OZONE=vec3(.000650,.001881,.000085);
 vec3 molecules() { return vec3(.005802,.013558,.033100)*f.airModel.z; }
@@ -260,24 +265,40 @@ float pathHeight(float h,float mu,float t) {
 
 #ifdef SKY_SAMPLING
 layout(set=0,binding=13) uniform sampler2D daylightTex;
+// Below a storm deck the long clear-air solar path is screened by cloud.
+// Use one bounded sky source for the visible horizon, fog and sky probes.
+float stormCover() {
+    float sheet=smoothstep(.42,.79,f.stratus.z)*smoothstep(.5,3.,f.stratus.y*f.stratus.w);
+    float below=1.-smoothstep(f.stratus.x,f.stratus.x+f.stratus.y,altitude(CAM));
+    return smoothstep(.4,.92,STORM)*sheet*below;
+}
+vec3 screenedSky(vec3 air) {
+    if (STORM<=.4) return air;
+    float cover=stormCover();
+    vec3 filtered=air*.95/(1.+2.15*luminance(air));
+    return mix(air,filtered,cover);
+}
+float skyBlend() {
+    return f.airModel.x*smoothstep(-.092,.072,SUN.y);
+}
 vec3 atmosphere(vec3 d) {
     // Keep existing astronomical twilight and night art direction. Crossfade
     // continuously while the solar disk approaches the horizon.
-    float blend=f.airModel.x*smoothstep(-.025,.135,SUN.y);
-    if (blend<=0.) return classicSky(d);
+    float blend=skyBlend();
+    if (blend<=0.) return screenedSky(classicSky(d));
     float height=clamp(altitude(CAM),0.,79.9);
     vec3 up=normalize(vec3(CAM.x,RADIUS+CAM.y,CAM.z));
     float y=clamp(dot(d,up),-1.,1.);
     float sy=clamp(dot(SUN,up),-1.,1.);
     float denom=sqrt(max(1.e-10,(1.-y*y)*(1.-sy*sy)));
     float az=acos(clamp((dot(d,SUN)-y*sy)/denom,-1.,1.));
-    float edge=asin(horizonCos(height));
+    float edge=f.columns.w;
     float v=sqrt(sat((asin(y)-edge)/(1.570796327-edge)));
     vec2 uv=tableUV(vec2(az/3.14159265,v),textureSize(daylightTex,0));
     vec3 sky=textureLod(daylightTex,uv,0.).rgb*f.airModel.y;
     // Below the apparent horizon, avoid stretching a bright tangent beam
     // across the entire lower hemisphere when the world has no terrain.
-    float below=smoothstep(.0,.16,horizonCos(height)-y);
+    float below=smoothstep(.0,.16,f.columns.z-y);
     vec3 ground=vec3(.22,.31,.39)*mix(.22,1.,smoothstep(-.03,.3,sy))*f.airModel.y;
     sky=mix(sky,ground,below);
     float overcast=smoothstep(.53,.92,f.stratus.z)*smoothstep(.3,4.,f.stratus.w*f.stratus.y)
@@ -285,21 +306,29 @@ vec3 atmosphere(vec3 d) {
     sky=mix(sky,vec3(luminance(sky))*.93,overcast*.85);
     sky=mix(sky,luminance(sky)*vec3(.61,.73,.82),STORM*.86);
     if (blend<1.) sky=mix(classicSky(d),sky,blend);
-    return sky;
+    return screenedSky(sky);
 }
 #endif
 
-vec2 weatherUV(vec2 xz) {
-    vec2 st=((xz-WIND)/SCALE + f.wind.zw) / 38.;
-    // Offset adjacent repeats of the cloud map with a slower air mass.
-    // Keep the deformation in advected world space when the camera moves.
-    return st+.056*(textureLod(weatherTex,st*.283+vec2(.41,.73),0.).ga-.5);
+// Low and middle decks share a 224 km tile of advected fronts. Each layer
+// advects at its own speed. Cell size and wind bearing don't turn a front.
+vec4 regionalWeather(vec2 advected) {
+    return textureLod(regionTex,(advected+f.wind.zw+vec2(21.,200.))/224.,0.);
+}
+float moisture(vec4 region) {
+    // Vary the width of the transition from clear to broken to closed.
+    return .5+(region.r-.5)*mix(.68,1.36,region.b);
 }
 
 // Relative height curves evolve continuously from stratus to towering cumulus.
 // Return signed density before erosion. Negative space can be skipped cheaply.
 float field(vec3 p, float h,float coarse) {
-    vec2 uv = weatherUV(p.xz);
+    vec4 region=regionalWeather(p.xz-WIND);
+    float bank=smoothstep(.39,.58,moisture(region)+.19*(f.cloud.x-.38));
+    float limit=bank+smoothstep(.33,.63,f.cloud.x)-.08;
+    if (limit<-.043) return limit;
+    vec2 st=((p.xz-WIND)/SCALE+f.wind.zw)/38.;
+    vec2 uv=st+.056*(region.ga-.5);
     vec4 w = textureLod(weatherTex,uv,0.);
     float type = sat(f.cloud.y + (w.b-.50)*1.25);
     float crown = .24 + .76*type;
@@ -314,8 +343,12 @@ float field(vec3 p, float h,float coarse) {
     float coverage = f.cloud.x + dot(w.rg-vec2(.5),vec2(.66,.16));
     // With strong erosion the drier gaps open up between humid patches.
     coverage+=.29*smoothstep(.96,1.4,f.cloud.w)*(w.a-.55);
+    // Dry air suppresses the whole column. Raising coverage always fills
+    // gaps before sealing the deck, even at the wet end of the range.
+    coverage+=mix(-.40,.046,bank)*(1.-smoothstep(.46,.63,f.cloud.x));
     float m = macro + (coverage-.5)*.73 - .478;
-    return m - (1.-profile)*.42 - .048*h;
+    float condensate=m-(1.-profile)*.42-.048*h;
+    return min(condensate,limit);
 }
 
 float erosion(vec3 p,float h,float dist,float coarse) {
@@ -385,6 +418,10 @@ float acDensity(vec3 p,float h,float detail) {
     vec2 xz=(p.xz-f.midWind.xy)/f.midMotion.x+f.wind.zw;
     int mode=int(f.acShape.x);
     if (mode==4) return turretDensity(xz,h,detail);
+    vec4 region=regionalWeather(p.xz-f.midWind.xy);
+    float waterVapour=moisture(region)+.42*(f.ac.z-.47);
+    float fringe=smoothstep(.385,.515,waterVapour);
+    if (fringe<=0.) return 0.;
     vec2 q=mat2(.93,.367,-.367,.93)*xz;
     // Wind shear stretches the top of a small, broken patch downstream.
     float shear=(mode==3 || mode==1) ? (1.-smoothstep(.25,.48,f.ac.z)) : 0.;
@@ -395,33 +432,53 @@ float acDensity(vec3 p,float h,float detail) {
         q=vec2(dot(xz,vec2(dir.y,-dir.x)),dot(xz,dir));
     }
     vec4 w=textureLod(weatherTex,q/27.+vec2(.368,.088),0.);
+    // Floccus and undulatus occupy the fringe of one moist air mass.
+    // Its wetter interior becomes a perforated sheet. Keep the broad field
+    // in advected coordinates so that turning the wind only turns the crests.
+    float sheet=(mode==1 || mode==2) ? smoothstep(.57,.70,waterVapour) : 0.;
     vec2 warp=textureLod(weatherTex,q*.043+vec2(.17,.43),0.).gb-.5;
     // Long wave crests modulated by wind shear, broken into small cellular puffs.
     float wave=q.y+.64*warp.y+.28*warp.x+.17*sin(.73*q.x+.31*q.y);
-    if (mode==2) wave=q.y+.33*warp.y+.11*warp.x+.13*sin(.44*q.x+.26*q.y)
+    if (mode==2) wave=q.y+.44*warp.y+.16*warp.x+.13*sin(.44*q.x+.26*q.y)
+                          +.70*(region.a-.5)
                           +.23*sin(.29*q.x-.54*q.y);
     float crest=mode==2 ? cos(7.28*wave) : cos(6.12*wave+.36*sin(1.8*q.x));
     if (mode==1 || mode==3) crest*=.17;
     float z=h-.47-.24*(w.b-.5)-.084*crest;
     float humid=(f.ac.z-.56)*.85+.51*(w.r-.5)+.18*(w.g-.5)+.14*crest;
-    if (mode==1) humid-=.034;
+    if (mode==1) humid+=.023;
     if (mode==2) {
         // Dampen the waves at the edges of each humid air mass. A constant
         // amplitude here would generate parallel stripes across the entire sky.
         float envelope=smoothstep(.26,.73,.65*w.r+.35*w.b);
-        humid=.84*(f.ac.z-.51)+.64*(w.r-.5)+.24*(w.g-.5)-.027
+        humid=.84*(f.ac.z-.51)+.64*(w.r-.5)+.24*(w.g-.5)-.012
              +mix(.035,.21,envelope)*crest;
     }
     if (mode==3) humid+=.14;
     humid+=shear*(.39*(w.a-.5)+.25*(w.r-.5)-.023);
-    if (humid<-.31) return 0.;
-    vec3 cells=vec3(q.x*.90+.084*h,wave*1.09,z*.45)+vec3(.15*warp,1.83);
+    if (humid<-.31 && sheet==0.) return 0.;
+    // Offset neighbouring tiles and move through different slices of the
+    // 3D noise. Keep the shear small across wave crests.
+    vec2 curl=.58*warp+.88*(region.ga-.5);
+    float slice=1.83+.37*(w.b-.5)+.44*(region.g-.5);
+    vec3 cells=vec3(q.x*.90+.084*h,wave*1.09,z*.45)+vec3(curl,slice);
     if (mode==1) cells.xy*=1.14;
-    if (mode==2) cells.xy*=vec2(.34,.93);
+    if (mode==2) cells.xy*=vec2(.42,.93);
     if (mode==3) cells.xy*=.76;
     vec4 b=textureLod(shapeTex,cells*.43,0.);
     float cell=dot(b,vec4(.22,.51,.19,.08))-.48;
     float mass=cell*(mode==2 ? .75 : 1.)+humid-1.27*z*z;
+    if (sheet>0.) {
+        // Blend densities, not texture coordinates. The rounded holes
+        // should not stretch into long parallel stripes at the transition.
+        float dz=h-.48-.17*(w.b-.5);
+        vec3 sheetCoord=vec3(xz*.79+curl,slice+dz*.27);
+        vec4 holes=textureLod(shapeTex,sheetCoord*.43,0.);
+        float pattern=dot(holes,vec4(.22,.51,.19,.08))-.48;
+        float water=.74*(f.ac.z-.51)+.21*(w.r-.5)+.079;
+        mass=mix(mass,water+1.27*pattern-1.72*dz*dz,sheet);
+    }
+    mass+=.039*smoothstep(.49,.64,waterVapour)-.30*(1.-fringe);
     if (detail>0. && mass>-.10) {
         vec4 e=textureLod(detailTex,cells*1.56+.12*b.gba,0.);
         mass+=detail*dot(e-.5,vec4(.152,.088,.067,.095));
@@ -429,27 +486,36 @@ float acDensity(vec3 p,float h,float detail) {
     float density=sat((mass+.008)*5.4);
     if (mode==2) density=sat((mass+.042)*2.1)*smoothstep(-.078,.13,mass);
     return density*smoothstep(0.,.14,h)*(1.-smoothstep(.8,1.,h))*
-           smoothstep(.0,.17,f.ac.z);
+           smoothstep(.0,.17,f.ac.z)*fringe;
 }
 
 float asDensity(vec3 p,float h,float detail) {
     if (h<=0. || h>=1. || f.stratus.z<=.001) return 0.;
     vec2 q=(p.xz-f.midWind.zw)/f.midMotion.y+f.wind.zw;
     q=mat2(.831,-.556,.556,.831)*q;
-    vec4 w=textureLod(weatherTex,q*.024+vec2(.17,.68),0.);
-    vec2 u=vec2(q.x*.66,q.y*1.42)+1.1*(w.bg-.5);
-    // Broad, continuous stratiform deck. Stretched fine texture follows the
-    // local humidity gradient beneath a softly undulating, diffuse ceiling.
-    float z=h-.52-.25*(w.b-.5);
-    vec4 n=textureLod(shapeTex,vec3(u*.123,z*.29+.83),0.);
-    float water=(f.stratus.z-.48)*.78+dot(w-.5,vec4(.39,.21,.14,.04))
-              +dot(n-.5,vec4(.19,.11,.07,.03));
-    if (detail>0.) {
-        vec4 filaments=textureLod(weatherTex,u*vec2(.067,.19)+.11*n.ga+h*.027,0.);
-        water+=detail*dot(filaments-.5,vec4(.105,.075,.048,.065));
+    // Correlate the whole vertical column. Broad humidity opens holes in
+    // the sheet; fibres only modulate existing water and cannot spawn puffs.
+    vec4 w=textureLod(weatherTex,q*vec2(.012,.021)+vec2(.17,.68),0.);
+    float humidity=dot(w.rga-.5,vec3(.41,.16,.07));
+    float cover=f.stratus.z;
+    float water=(cover-.48)*.80+humidity;
+    // Broken veils thin out over the same dry sector. A continuous
+    // overcast or storm sheet remains independent of the lower clouds.
+    if (cover<.6) {
+        float bank=moisture(regionalWeather(p.xz-f.midWind.zw));
+        water-=.16*(1.-smoothstep(.35,.54,bank))*(1.-smoothstep(.4,.6,cover));
     }
-    float profile=(1.-smoothstep(.06,.5,abs(z)))*smoothstep(0.,.07,h)*(1.-smoothstep(.92,1.,h));
-    return sat(1.78*water+.12)*profile*smoothstep(0.,.16,f.stratus.z);
+    float mass=smoothstep(-.045,.22,water);
+    if (mass<=0.) return 0.;
+    float z=h-.5-.115*(w.b-.5);
+    float profile=1.-smoothstep(.075,.485,abs(z));
+    float density=mass*(.28+.72*smoothstep(.41,1.,cover))*clamp(1.+humidity*.86,.76,1.2);
+    if (detail>0.) {
+        vec2 u=q*vec2(.022,.115)+.09*(w.gb-.5)+h*.012;
+        vec2 fibres=textureLod(weatherTex,u,0.).rg;
+        density*=1.+detail*dot(fibres-.5,vec2(.11,.065));
+    }
+    return sat(density)*profile*smoothstep(.0,.08,h)*(1.-smoothstep(.92,1.,h));
 }
 
 #ifdef LIGHT_INTEGRAL

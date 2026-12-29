@@ -6,22 +6,26 @@ const NAMES := ["晴昼", "金晖", "晚霞", "风暴", "云海", "高积云", "
 	"晴空浮云", "斜阳碎云", "湖畔火烧云", "雨前锋面", "逆温云海", "海风波云", "薄幕透日", "暮色云隙", "远山云塔",
 	"薄霭远云", "湖畔粉霞", "金顶云塔"]
 const TIPS := [
-	"日间积云和高空卷云", "金色侧光照亮积云边缘", "低角度暖阳照亮积云", "浓密的风暴云和强风", "连片低云，适合从云顶俯瞰",
+	"日间积云和高空卷云", "金色侧光照亮积云边缘", "低角度暖阳照亮积云", "透光云幕下的厚重风暴云，伴随强风和云内闪电", "连片低云，适合从云顶俯瞰",
 	"单独观察中层高积云", "单独观察高层云的透光", "低云、高积云、高层云和卷云叠加", "局部共底的堡状高积云和上方云幕",
 	"低云之间露出零散的高积云和薄卷云", "低处的破碎层积云和高处成片的高积云",
 	"低层蓝灰云块、橙红高积云底与薄卷云。手动太阳下朝 −Z 观看",
 	"深厚高层云下方的低碎云与中层云块", "铺展的低云海上漂浮零散高积云，适合从云顶观看",
-	"小片低云衬托风向垂直的波状高积云", "日轮透过高层云，低处的层状云在雾中铺开",
+	"局部波脊与漏隙云相接，上空卷云沿风向延伸", "日轮透过高层云，低处的层状云在雾中铺开",
 	"日落后的低云剪影和高处透星的云隙", "蓝灰色云幕下分散的堡状高积云，点缀低云",
 	"侧望日落，淡黄天光下有低矮的蓝灰远云，中层碎云渐散",
 	"向北看落日，近地平线呈金黄，薄云迎光一侧偏杏粉",
 	"蓝灰云幕的开口下，成簇云塔的向阳面呈淡金色",
 ]
-const VERSION := 2
+const VERSION := 3
 const V1_KEYS := [
 	"coverage", "cloud_type", "extinction", "erosion", "cloud_base", "thickness",
 	"cloud_scale", "cirrus", "map_offset", "sun_elevation", "sun_azimuth", "haze",
 	"shadow_strength", "storm", "brightness", "wind_speed", "wind_angle",
+]
+const V2_KEYS := V1_KEYS + [
+	"altocumulus", "ac_pattern", "ac_base", "ac_thickness", "ac_extinction", "ac_scale", "ac_wind",
+	"altostratus", "as_base", "as_thickness", "as_extinction", "as_scale", "as_wind",
 ]
 const DEFAULTS := {
 	"coverage": .43, "cloud_type": .87, "extinction": 15., "erosion": 1.,
@@ -33,6 +37,7 @@ const DEFAULTS := {
 	"ac_extinction": 12., "ac_scale": .68, "ac_wind": 1.55,
 	"altostratus": 0., "as_base": 5550., "as_thickness": 1200.,
 	"as_extinction": 2.7, "as_scale": .8, "as_wind": 1.9,
+	"distant_clouds": 0., "lightning_strength": 0., "lightning_interval": 8.,
 }
 const VARIANTS := [
 	{},
@@ -43,17 +48,19 @@ const VARIANTS := [
 	{"coverage": .64, "sun_azimuth": -32., "sun_elevation": 17., "cloud_scale": 1.16,
 	 "map_offset": Vector2(-2350,1100), "storm": .94, "wind_speed": 42.,
 	 "extinction": 26., "cloud_type": .68, "cloud_base": 1150., "thickness": 3150.,
-	 "erosion": .88, "cirrus": .22, "brightness": 1.06, "haze": 1.04},
+	 "erosion": .88, "cirrus": .12, "brightness": 1.06, "haze": 1.04,
+	 "altostratus": .81, "as_base": 4850., "as_thickness": 1300., "as_extinction": 3.3,
+	 "lightning_strength": 1.},
 	{"coverage": .60, "sun_azimuth": 44., "sun_elevation": 12., "cloud_scale": 1.03,
 	 "map_offset": Vector2(1150,-2640), "wind_speed": 26., "cloud_type": .52,
 	 "thickness": 2250., "extinction": 20., "brightness": .94, "erosion": .74},
 	{"coverage": 0., "cirrus": 0., "altocumulus": .51, "sun_elevation": 20.},
 	{"coverage": 0., "cirrus": 0., "altostratus": .81, "sun_azimuth": 29.},
-	{"coverage": .31, "cirrus": .38, "altocumulus": .38, "altostratus": .43,
-	 "as_extinction": 2.5, "as_scale": 1., "sun_elevation": 11., "sun_azimuth": 18.},
+	{"coverage": .245, "cirrus": .19, "altocumulus": .265, "altostratus": .35,
+	 "as_extinction": 2.1, "as_scale": 1., "sun_elevation": 11., "sun_azimuth": 18.},
 	{"coverage": 0., "cirrus": .02, "altocumulus": .54, "ac_pattern": 4,
 	 "ac_base": 2000., "ac_thickness": 2600., "ac_scale": 1., "ac_extinction": 14.,
-	 "altostratus": .47, "as_base": 5550., "as_thickness": 980., "as_extinction": 3.2,
+	 "altostratus": .37, "as_base": 5550., "as_thickness": 980., "as_extinction": 2.4,
 	 "as_scale": 1.23, "map_offset": Vector2(5900,-1300), "wind_speed": 10.,
 	 "haze": .83, "sun_elevation": 11., "sun_azimuth": -110., "brightness": .84},
 	# Mixed skies. Each has a distinct layout, independent of solar time.
@@ -97,7 +104,7 @@ const VARIANTS := [
 	{"coverage": .23, "cloud_type": .37, "thickness": 820., "cloud_base": 1020.,
 	 "cloud_scale": .77, "cirrus": .11, "altocumulus": .56, "ac_pattern": 4,
 	 "ac_base": 2150., "ac_thickness": 2540., "ac_scale": .8, "ac_extinction": 15.,
-	 "altostratus": .52, "as_base": 5110., "as_thickness": 1130., "as_extinction": 3.5,
+	 "altostratus": .42, "as_base": 5110., "as_thickness": 1130., "as_extinction": 2.8,
 	 "as_scale": 1.26, "map_offset": Vector2(-3300,2900), "wind_speed": 8.,
 	 "haze": .69, "sun_elevation": 10., "sun_azimuth": -95., "brightness": .88},
 	# Low-angle light studies. Same north-facing camera, different cloud fields.
@@ -166,12 +173,16 @@ static func read(node: Node, path: String) -> Dictionary:
 		return {}
 	var data: Dictionary = json.data
 	var version: Variant = data.get("volumetric_clouds")
-	if not _number(version) or (version != 1 and version != VERSION) or not data.get("weather") is Dictionary:
+	if not _number(version) or (version != 1 and version != 2 and version != VERSION):
 		return {}
-	if version == VERSION and data.size() != 2:
+	if data.size() != 2 or not data.get("weather") is Dictionary:
 		return {}
 	var values: Dictionary = data.weather
-	var keys := V1_KEYS if version == 1 else DEFAULTS.keys()
+	var keys := DEFAULTS.keys()
+	if version == 1:
+		keys = V1_KEYS
+	elif version == 2:
+		keys = V2_KEYS
 	if values.size() != keys.size() or not values.has_all(keys):
 		return {}
 	var offset: Variant = values.map_offset
@@ -203,8 +214,8 @@ static func read(node: Node, path: String) -> Dictionary:
 		validated += 1
 	if validated != values.size():
 		return {}
-	# Loading a v1 sky must clear both middle layers even if the previous weather used them.
-	return DEFAULTS.merged(values, true) if version == 1 else values
+	# Older skies must not inherit layers or lightning from the previous weather.
+	return DEFAULTS.merged(values, true) if version < VERSION else values
 
 
 static func _number(value: Variant) -> bool:

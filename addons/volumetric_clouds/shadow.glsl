@@ -93,9 +93,9 @@ float middleDepth(vec3 p,vec3 source,vec4 layer,bool ac) {
 
 void main() {
     ivec2 id=ivec2(gl_GlobalInvocationID.xy);
-    // No receivers need a shadow field when all three volumes are disabled.
-    // A single workgroup supplies the two sky probes for fog and cirrus.
-    if (lowestBase()>=FAR) {
+    // A single workgroup refreshes just the sky probes, even with active
+    // clouds. A full atlas dispatch also fills these two reserved texels.
+    if (gl_NumWorkGroups.x==1u) {
         if (id==ivec2(0,0)) imageStore(lightMap,DOME_PROBE,vec4(skyProbe(false),1.));
         if (id==ivec2(1,0)) imageStore(lightMap,RIM_PROBE,vec4(skyProbe(true),1.));
         return;

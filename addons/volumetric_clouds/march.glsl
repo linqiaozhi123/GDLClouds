@@ -10,6 +10,7 @@ layout(set=0,binding=6) uniform sampler2D sceneDepth;
 layout(set=0,binding=7) uniform sampler2D columnsTex;
 layout(set=0,binding=9) uniform sampler3D volumeTex;
 layout(set=0,binding=10) uniform sampler3D occupancyTex;
+layout(set=0,binding=14,r16f) uniform restrict writeonly image2D flashOut;
 
 LightPath towerLight(vec3 p,float rho,vec3 lightDir,float jitter,float detail,float column) {
     float side=float(textureSize(volumeTex,0).x);
@@ -86,6 +87,7 @@ struct Radiance {
     float first;
     float drift;
     float veil;
+    float flash;
 };
 
 void marchSegment(inout Radiance result, vec2 interval, int mask, vec3 d, vec3 air, vec3 mist,
@@ -95,7 +97,9 @@ void marchSegment(inout Radiance result, vec2 interval, int mask, vec3 d, vec3 a
     bool low=(mask&1)!=0;
     bool ac=(mask&2)!=0;
     bool stratus=(mask&4)!=0;
-    bool towerOnly=mask==2 && f.acShape.x>3.5;
+    bool towers=ac && f.acShape.x>3.5;
+    bool towerOnly=mask==2 && towers;
+    bool direct=f.optics.w>0. && (SUN.y>-.093 || f.moonlight.w>0.);
     vec3 lightDir=directSource();
     float focus=smoothstep(.976,.999,mu);
     float sunset=afterglow();
@@ -107,7 +111,7 @@ void marchSegment(inout Radiance result, vec2 interval, int mask, vec3 d, vec3 a
     // Thin decks need fewer samples unless the view grazes the cloud base.
     float budget=low ? 1. : (ac ? .48 : .25);
     if (ac) budget=max(budget,.43+.26*smoothstep(1.,8.,len));
-    if (ac && f.acShape.x>3.5) budget=max(budget,1.);
+    if (towers) budget=max(budget,1.);
     // A second cloud layer can split one continuous crossing into several
     // events. Allocate the budget by crossed height instead of paying for a
     // complete slab at every event. Retain full sampling on long grazing rays.
@@ -166,7 +170,10 @@ void marchSegment(inout Radiance result, vec2 interval, int mask, vec3 d, vec3 a
                 continue;
             }
             empty=0;
-            if (raw>=-.043) rho.x=sat((raw-erosion(pos,h.x,t,coarse))*5.8);
+            // Erosion is at least mix(-.042,.043,coarse). Keep a small
+            // rounding margin and leave the stride/retrace decision above intact.
+            if (raw>=mix(-.042,.043,coarse)-.000001)
+                rho.x=sat((raw-erosion(pos,h.x,t,coarse))*5.8);
         }
         if (ac) rho.y=acDensity(pos,h.y,acDetail);
         if (towerOnly) {
@@ -224,42 +231,53 @@ void marchSegment(inout Radiance result, vec2 interval, int mask, vec3 d, vec3 a
                 incident=mix(incident,grazingLight,sunset);
                 sky*=1.-sunset*vivid*(.49+.38*warm);
             }
-            vec3 L=vec3(0.);
-            if (rho.x>0.) {
-                LightPath path=lightDepth(pos,rho.x,jitter,lightDir,coarse,column.x);
-                L+=share.x*lighting(mu,phase,rho.x,path,shadow.y+shadow.z,incident,diffuseSource,sky);
-            }
-            if (rho.y>0.) {
-                LightPath path;
-                if (f.acShape.x>3.5) path=towerLight(pos,rho.y,lightDir,jitter,acDetail,column.y);
-                else path=selfDepth(pos,rho.y,f.ac,lightDir,jitter,true,acDetail,column.y);
-                float gain=mix(.78,1.48,smoothstep(.55,1.8,f.ac.y));
-                vec3 fill=sky;
-                if (f.acShape.x>3.5) {
-                    // Under a thick core, a short cone can miss the next lobe.
-                    // Compare it with the sun-aligned column through this point.
-                    // The column includes material behind the sample, so trust
-                    // it only where the ray enters through the base.
-                    float overheadOD=overhead.y;
-                    float sheltered=(1.-exp(-.24*overheadOD))*(1.-smoothstep(.08,.35,h.y));
-                    float support=smoothstep(.012,.16,lightDir.y)*sheltered;
-                    float missing=max(0.,shadow.y-path.tau);
-                    path.tau+=support*min(missing,7.);
-                    // Some skylight enters through the exposed sides. Grazing
-                    // sunlight can still arrive directly through gaps at dusk.
-                    // Downwelling diffuse light fades towards the core.
-                    // A short path to the lower boundary also admits light
-                    // reflected from below, including in a broad solar shadow.
-                    float toBase=max(0.,h.y-.035)*f.ac.y*f.ac.w;
-                    float bounce=exp(-toBase*(.11+.46*rho.y));
-                    fill+=sheltered*(ambient*.09+horizonLight*.11)*(.15+1.96*bounce);
-                    gain=mix(gain,1.,sheltered);
+            // In moonless darkness only ambient sky and tower bounce survive.
+            vec3 L=sky;
+            if (direct || towers) {
+                L=vec3(0.);
+                if (rho.x>0.) {
+                    LightPath path=lightDepth(pos,rho.x,jitter,lightDir,coarse,column.x);
+                    L+=share.x*lighting(mu,phase,rho.x,path,shadow.y+shadow.z,incident,diffuseSource,sky);
                 }
-                L+=share.y*lighting(mu,phase,rho.y,path,shadow.x+shadow.z,incident*gain,diffuseSource,fill);
-            }
-            if (rho.z>0.) {
-                LightPath path=selfDepth(pos,rho.z,f.stratus,lightDir,jitter,false,0.,column.z);
-                L+=share.z*lighting(mu,.43+.15*phase,rho.z,path,shadow.x+shadow.y,incident*.42,diffuseSource,sky);
+                if (rho.y>0.) {
+                    LightPath path;
+                    if (towers) path=towerLight(pos,rho.y,lightDir,jitter,acDetail,column.y);
+                    else path=selfDepth(pos,rho.y,f.ac,lightDir,jitter,true,acDetail,column.y);
+                    float gain=mix(.78,1.48,smoothstep(.55,1.8,f.ac.y));
+                    vec3 fill=sky;
+                    if (towers) {
+                        // Under a thick core, a short cone can miss the next lobe.
+                        // Compare it with the sun-aligned column through this point.
+                        // The column includes material behind the sample, so trust
+                        // it only where the ray enters through the base.
+                        float overheadOD=overhead.y;
+                        float sheltered=(1.-exp(-.24*overheadOD))*(1.-smoothstep(.08,.35,h.y));
+                        float support=smoothstep(.012,.16,lightDir.y)*sheltered;
+                        path.tau+=support*min(max(0.,shadow.y-path.tau),7.);
+                        // Some skylight enters through the exposed sides. Grazing
+                        // sunlight can still arrive directly through gaps at dusk.
+                        // Downwelling diffuse light fades towards the core.
+                        // A short path to the lower boundary also admits light
+                        // reflected from below, including in a broad solar shadow.
+                        float toBase=max(0.,h.y-.035)*f.ac.y*f.ac.w;
+                        float bounce=exp(-toBase*(.11+.46*rho.y));
+                        fill+=sheltered*(ambient*.09+horizonLight*.11)*(.15+1.96*bounce);
+                        gain=mix(gain,1.,sheltered);
+                        // Slant light outlines the exposed sides of a turret.
+                        // Keep sheltered bases and overhead sun unchanged.
+                        float side=(1.-sheltered)*(1.-smoothstep(.24,.65,lightDir.y))
+                                  *smoothstep(.015,.14,lightDir.y);
+                        float facing=exp(-path.tau*.6);
+                        float wrap=smoothstep(-.70,.08,mu);
+                        gain*=mix(1.,mix(.65,1.28,facing)*mix(.50,1.22,wrap),side);
+                        fill*=1.-.16*side*(1.-facing);
+                    }
+                    L+=share.y*lighting(mu,phase,rho.y,path,shadow.x+shadow.z,incident*gain,diffuseSource,fill);
+                }
+                if (rho.z>0.) {
+                    LightPath path=selfDepth(pos,rho.z,f.stratus,lightDir,jitter,false,0.,column.z);
+                    L+=share.z*lighting(mu,.43+.15*phase,rho.z,path,shadow.x+shadow.y,incident*.42,diffuseSource,sky);
+                }
             }
             // Air changes radiance, never the cloud's optical depth. Only
             // taper extinction in the outer guard band of the ray budget.
@@ -272,6 +290,15 @@ void marchSegment(inout Radiance result, vec2 interval, int mask, vec3 d, vec3 a
             float segment=min(ds, interval.y-t+ds*jitter);
             float opacity=1.-exp(-extinction*segment);
             float weight=result.trans*opacity;
+            // Accumulate in the same optical order as the clouds, keeping
+            // short-lived light out of the long-lived radiance history.
+            if (f.weatherFX.y>0.) {
+                vec3 offset=(pos-f.strike.xyz)/max(.3,f.strike.w);
+                offset.y*=1.28;
+                float d2=dot(offset,offset);
+                float scatter=1./(1.+d2*6.);
+                result.flash+=weight*(scatter*scatter*3.6+exp(-d2*.74)*.38);
+            }
             if (opacity>.01) result.first=min(result.first,t);
             result.scattered+=L*weight;
             result.weighted+=t*weight;
@@ -285,12 +312,47 @@ void marchSegment(inout Radiance result, vec2 interval, int mask, vec3 d, vec3 a
 
 void main() {
     ivec2 id=ivec2(gl_GlobalInvocationID.xy);
+    if (f.resolve.w>0.) id.x=2*id.x+((id.y+int(f.resolve.w)-1)&1);
+    if (f.resolve.w<0.) {
+        // Visit each site of a 4x2 tile once, distributing early samples.
+        int i=int(-f.resolve.w)-1;
+        id=id*ivec2(4,2)+ivec2(2*(i&1)+((i>>1)&1),(i^(i>>1)^(i>>2))&1);
+    }
     ivec2 size=imageSize(cloudOut);
     if (any(greaterThanEqual(id,size))) return;
+    if (f.weatherFX.y>0.) imageStore(flashOut,id,vec4(0.));
     vec2 uv=(vec2(id)+.5)/vec2(size);
     vec3 d=ray(uv);
+    // Reject rays before evaluating the sky, probe lighting and phase function.
+    vec2 empty=vec2(FAR,-FAR);
+    vec2 low=f.cloud.x>.001 ? shell(CAM,d,f.layer.xy) : empty;
+    vec2 ac=f.ac.z>.001 ? shell(CAM,d,f.ac.xy) : empty;
+    vec2 stratus=f.stratus.z>.001 ? shell(CAM,d,f.stratus.xy) : empty;
+    vec3 begin=vec3(low.x,ac.x,stratus.x);
+    vec3 end=vec3(low.y,ac.y,stratus.y);
+    begin=mix(vec3(FAR),begin,lessThan(begin,end));
+    float start=min(begin.x,min(begin.y,begin.z));
+    if (start>=FAR) {
+        imageStore(cloudOut,id,vec4(0.,0.,0.,1.));
+        imageStore(distanceOut,id,vec4(FAR,FAR,1.,0.));
+        return;
+    }
     float z=textureLod(sceneDepth,uv,0.).r;
     float stop=z>.0 ? linearDistance(z,d) : FAR;
+    // Do not march the sky behind opaque terrain. Keep a guard band for
+    // silhouettes: several full-resolution pixels share a single cloud ray.
+    if (z>0. && stop<=start) {
+        vec2 guard=1.5/vec2(size);
+        vec4 neighbors=vec4(textureLod(sceneDepth,uv+guard,0.).r,
+            textureLod(sceneDepth,uv-guard,0.).r,textureLod(sceneDepth,uv+vec2(guard.x,-guard.y),0.).r,
+            textureLod(sceneDepth,uv+vec2(-guard.x,guard.y),0.).r);
+        float farZ=min(min(neighbors.x,neighbors.y),min(neighbors.z,neighbors.w));
+        if (farZ>0. && linearDistance(farZ,d)<start*.96) {
+            imageStore(cloudOut,id,vec4(0.,0.,0.,1.));
+            imageStore(distanceOut,id,vec4(max(3.,start),FAR,1.,0.));
+            return;
+        }
+    } else if (stop>start) end=min(end,vec3(stop));
     vec3 lightDir=directSource();
     float mu=dot(d,lightDir);
     // Broad side scattering and a narrow silver lining. Lowering the sun
@@ -313,38 +375,16 @@ void main() {
     float moon=(1.-smoothstep(-.24,-.093,SUN.y))*min(3.,f.moonlight.w);
     sun+=f.moonTint.rgb*vec3(.023,.035,.058)*moon*f.options.z*f.optics.w*(1.-.74*STORM);
     float jitter=fract(52.982*fract(dot(vec2(id),vec2(.06711056,.00583715)))+f.quality.w);
-    Radiance r=Radiance(vec3(0.),1.,0.,FAR,0.,0.);
-    vec2 empty=vec2(FAR,-FAR);
-    vec2 low=f.cloud.x>.001 ? shell(CAM,d,f.layer.xy) : empty;
-    vec2 ac=f.ac.z>.001 ? shell(CAM,d,f.ac.xy) : empty;
-    vec2 stratus=f.stratus.z>.001 ? shell(CAM,d,f.stratus.xy) : empty;
+    Radiance r=Radiance(vec3(0.),1.,0.,FAR,0.,0.,0.);
     // Sweep ray intersections in camera order, jumping over empty altitude
     // gaps. This works from the ground, inside a cloud, and looking down.
-    vec3 begin=vec3(low.x,ac.x,stratus.x);
-    vec3 end=vec3(low.y,ac.y,stratus.y);
-    begin=mix(vec3(FAR),begin,lessThan(begin,end));
-    float start=min(begin.x,min(begin.y,begin.z));
-    // Do not march the sky behind opaque terrain. Keep a guard band for
-    // silhouettes: several full-resolution pixels share a single cloud ray.
-    if (z>0. && stop<=start && start<FAR) {
-        vec2 guard=1.5/vec2(size);
-        vec4 neighbors=vec4(textureLod(sceneDepth,uv+guard,0.).r,
-            textureLod(sceneDepth,uv-guard,0.).r,textureLod(sceneDepth,uv+vec2(guard.x,-guard.y),0.).r,
-            textureLod(sceneDepth,uv+vec2(-guard.x,guard.y),0.).r);
-        float farZ=min(min(neighbors.x,neighbors.y),min(neighbors.z,neighbors.w));
-        if (farZ>0. && linearDistance(farZ,d)<start*.96) {
-            imageStore(cloudOut,id,vec4(0.,0.,0.,1.));
-            imageStore(distanceOut,id,vec4(max(3.,start),FAR,1.,0.));
-            return;
-        }
-    } else if (stop>start) end=min(end,vec3(stop));
     float t=start;
     for(int part=0;part<5;part++) {
         bvec3 pending=greaterThan(end,vec3(t));
         bvec3 future=greaterThan(begin,vec3(t));
         vec3 event=mix(vec3(FAR),mix(end,begin,future),pending);
         float next=min(event.x,min(event.y,event.z));
-        if (next>=FAR || r.trans<.000002) break;
+        if (next>=FAR || r.trans<mix(.0025,.000002,smoothstep(.976,.999,mu))) break;
         int mask=(pending.x && !future.x ? 1 : 0)
                 |(pending.y && !future.y ? 2 : 0)
                 |(pending.z && !future.z ? 4 : 0);
@@ -355,4 +395,5 @@ void main() {
     float drift=r.trans<.999 ? r.drift/(1.-r.trans) : 1.;
     imageStore(cloudOut,id,vec4(r.scattered,r.trans));
     imageStore(distanceOut,id,vec4(dist,min(r.first,dist),drift,r.veil));
+    if (f.weatherFX.y>0.) imageStore(flashOut,id,vec4(r.flash));
 }

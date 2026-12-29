@@ -2,8 +2,8 @@
 @icon("res://addons/volumetric_clouds/icon.svg")
 class_name VolumetricClouds
 extends Node
-## 天穹体积云。添加到 3D 场景即可运行。使用 Forward+ 和普通透视相机，1 单位代表 1 米。
-## 在 3D 工具栏的「体积云」菜单中可添加节点、预览或分享天气参数。
+## GDLClouds 体积云。添加到 3D 场景即可运行。使用 Forward+ 和普通透视相机，1 单位代表 1 米。
+## 在 3D 工具栏的「GDLClouds」菜单中可添加节点、预览或分享天气参数。
 
 const Effect := preload("res://addons/volumetric_clouds/cloud_effect.gd")
 const Weather := preload("res://addons/volumetric_clouds/weather.gd")
@@ -32,6 +32,8 @@ enum Preset { DAY, GOLDEN_HOUR, SUNSET, STORM, CLOUD_SEA, ALTOCUMULUS, ALTOSTRAT
 @export_enum("性能", "均衡", "高", "跟随运行画质") var preview_quality_limit := 1
 ## 控制云层重建的局部锐度。0 保留抗锯齿，关闭额外锐化。不影响场景物体、星空与日月。
 @export_range(0., 1., .01) var cloud_sharpness := .55
+## 固定镜头下交替更新两组云层像素，降低体积采样耗时。快速移动、穿云或切换天气时自动恢复完整采样。运动物体边缘可能滞后一帧。
+@export var interleaved_sampling := false
 
 @export_group("时间")
 ## 手动模式保留天气预设和原灯光逻辑。其余模式均以指定地点的太阳为准。
@@ -105,17 +107,19 @@ enum Preset { DAY, GOLDEN_HOUR, SUNSET, STORM, CLOUD_SEA, ALTOCUMULUS, ALTOSTRAT
 @export_range(100., 8000., 10., "suffix:m") var cloud_base := 1450.0
 ## 体积云所在的垂直范围，实际高度随云型变化。
 @export_range(300., 6200., 10., "suffix:m") var thickness := 2650.0
-## 增大云团和天气分区的尺寸。
+## 调整低云团的大小。各层共用的大片干湿区保持原来的尺度。
 @export_range(.3, 3., .01) var cloud_scale := .72
 ## 高空薄卷云的可见度。设为 0 可隐藏。
 @export_range(0., 1., .01) var cirrus := .55
-## 天气图原点偏移，单位为米。修改它可以在同一视角重新构图。
+## 晴空地平线附近的稀疏碎云，随风漂移。0 保留完全无云的天空，不启用体积步进。
+@export_range(0., 1., .01) var distant_clouds := 0.
+## 天气图原点偏移，单位为米。移动数公里可换到云区边缘，移动数十公里可切换干湿区。
 @export var map_offset := Vector2(800., -1900.)
 
 @export_group("中云 · 高积云")
 ## 成群或成带的中层云块。0 关闭，和低云、高层云独立。
 @export_range(0., 1., .001) var altocumulus := 0.
-## 絮状为小云簇。波状云带垂直于风向。成层漏隙可见大片云块间的天空。堡状有相连的云底和向上发展的云塔，建议厚度 1800–2600 米。
+## 絮状和波状云集中在云片边缘，与成层漏隙相邻。波脊横跨风向，上方卷云沿风向拉成长带。堡状云建议厚度 1800–2600 米。
 @export_enum("自然混合", "絮状", "波状", "成层漏隙", "堡状") var ac_pattern := 0
 ## 海平面以上的高积云底部高度。云层可重叠。
 @export_range(1500., 8000., 10., "suffix:m") var ac_base := 4400.
@@ -188,6 +192,10 @@ enum Preset { DAY, GOLDEN_HOUR, SUNSET, STORM, CLOUD_SEA, ALTOCUMULUS, ALTOSTRAT
 @export_range(0., 1., .01) var shadow_strength := .56
 ## 加深云层并降低天空饱和度。
 @export_range(0., 1., .01) var storm := 0.0
+## 云内闪光与分支电弧的亮度。设为 0 禁用闪电。仅在有低云时生效。
+@export_range(0., 2., .01) var lightning_strength := 0.
+## 自动闪电的平均间隔，按实际秒计。每次间隔略有不同。
+@export_range(3., 30., .1, "suffix:s") var lightning_interval := 8.
 ## 云层直接受光面的亮度。
 @export_range(0., 4., .01) var brightness := 1.05
 ## 自动模式在没有环境或使用线性色调映射时保护云层和球形大气的亮部细节。使用自定义 HDR 后处理时可选「关闭」。
@@ -225,6 +233,13 @@ var _sun_color: Color
 var _sun_energy: float
 var _clock_seconds := 0.0
 var _sky_seconds := 0.0
+var _strike_time := -1.
+var _next_strike := 0.
+var _strike_origin := Vector3.ZERO
+var _strike_axis := Vector2.ZERO
+var _strike_seed := 0.
+var _strike_number := 0
+var _pending_strike := false
 var _builtin_textures := {}
 var _automatic_sun: DirectionalLight3D
 var _moon_light: DirectionalLight3D
@@ -319,6 +334,64 @@ func advance_clock(delta: float) -> void:
 	if time_mode == Clock.GAME:
 		_clock_seconds += delta * time_scale
 	_sky_seconds += delta
+	if lightning_strength <= 0. or coverage <= .001:
+		_reset_storm()
+	elif _strike_time >= 0.:
+		_strike_time += delta
+		if _strike_time > .76:
+			_strike_time = -1.
+
+
+func _reset_storm() -> void:
+	_next_strike = 0.
+	_strike_time = -1.
+	_pending_strike = false
+
+
+## 在下一帧触发一场局部闪电。返回 false 表示低云或闪电已关闭。
+func trigger_lightning() -> bool:
+	if not enabled or lightning_strength <= 0. or coverage <= .001:
+		return false
+	_pending_strike = true
+	return true
+
+
+func _storm_frame(view: Camera3D) -> PackedFloat32Array:
+	var glow := 0.
+	var channel := 0.
+	if lightning_strength > 0. and coverage > .001 and is_instance_valid(view) and view.is_inside_tree():
+		if _next_strike <= 0.:
+			_next_strike = _sky_seconds + minf(2.6, lightning_interval*.45)
+		if _pending_strike or _sky_seconds >= _next_strike:
+			_pending_strike = false
+			_strike_number += 1
+			var rng := RandomNumberGenerator.new()
+			rng.seed = 13781 + _strike_number * 1543
+			var aim := -view.global_basis.z
+			var axis := Vector2(aim.x, aim.z).normalized()
+			if axis.is_zero_approx():
+				axis = Vector2(0., -1.)
+			_strike_axis = axis.rotated(rng.randf_range(-.53,.53))
+			var distance := rng.randf_range(4.5, 8.5)
+			var pos := view.global_position*.001
+			_strike_origin = Vector3(pos.x + _strike_axis.x*distance,
+				(cloud_base + .27*thickness)*.001, pos.z + _strike_axis.y*distance)
+			_strike_seed = rng.randf_range(1., 900.)
+			_strike_time = 0.
+			_next_strike = _sky_seconds + lightning_interval * rng.randf_range(.70,1.30)
+		if _strike_time >= 0.:
+			# A short return stroke followed by a softer, longer cloud response.
+			var t := _strike_time
+			var echo := maxf(0., t - .185)
+			var second := smoothstep(.165, .185, t) * (.34 + .45 * fmod(_strike_seed, 1.))
+			channel = lightning_strength * (exp(-t*18.) + second*exp(-echo*24.))
+			glow = lightning_strength * (exp(-t*6.8) + second*exp(-echo*8.5))
+			glow *= 1. - smoothstep(.49,.76,t)
+	else:
+		_reset_storm()
+	return PackedFloat32Array([distant_clouds, glow, channel, _strike_seed,
+		_strike_origin.x, _strike_origin.y, _strike_origin.z, minf(2.5,thickness*.00062),
+		_strike_axis.x, _strike_axis.y, 0., 0.])
 
 
 func _direction(azimuth: float, elevation: float) -> Vector3:
@@ -450,7 +523,8 @@ func get_preset_values(index: int) -> Dictionary:
 ## 晴空与少云快捷设置。保留太阳方位、时钟与风向，可和普通天气一样保存为 JSON。
 func get_open_sky(few_clouds := false) -> Dictionary:
 	var values := {"coverage": 0., "altocumulus": 0., "altostratus": 0., "cirrus": 0.,
-		"storm": 0., "haze": .64}
+		"storm": 0., "haze": .64, "distant_clouds": .48 if not few_clouds else 0.,
+		"lightning_strength": 0.}
 	if few_clouds:
 		values.merge({"coverage": .232, "cloud_type": .81, "extinction": 13., "erosion": .9,
 			"cloud_base": 1570., "thickness": 2050., "cloud_scale": .91,
@@ -478,6 +552,7 @@ func load_weather(path: String) -> Error:
 
 
 func apply_weather(values: Dictionary) -> void:
+	_reset_storm()
 	for key in Weather.DEFAULTS:
 		if values.has(key):
 			set(key, values[key])
@@ -505,7 +580,7 @@ func _enter_tree() -> void:
 	# The editor plugin owns the temporary viewport effect. Never write to an edited camera.
 	set_process(not Engine.is_editor_hint() and RenderingServer.get_current_rendering_method() == "forward_plus")
 	if not Engine.is_editor_hint() and not is_processing():
-		push_warning("天穹体积云需要 Godot Forward+，当前渲染器下已停用。")
+		push_warning("GDLClouds 需要 Godot Forward+，当前渲染器下已停用。")
 
 
 func _exit_tree() -> void:
@@ -700,8 +775,10 @@ func send_frame(effect: Effect, offset: Vector2, preview := false, preview_camer
 	var protect := cloud_highlights == Highlights.ON or (cloud_highlights == Highlights.AUTO
 			and (not env or env.tonemap_mode == Environment.TONE_MAPPER_LINEAR))
 	var exposure := maxf(.001, env.tonemap_exposure) if env else 1.
-	values.append_array(PackedFloat32Array([exposure if protect else 0., cloud_sharpness, tower_detail, 0.]))
+	values.append_array(PackedFloat32Array([exposure if protect else 0., cloud_sharpness, tower_detail, float(interleaved_sampling)]))
 	values.append_array(PackedFloat32Array([float(atmosphere_mode == 0), sky_energy, rayleigh_density, mie_anisotropy]))
+	assert(values.size() == Effect.FRAME_SETTINGS)
+	values.append_array(_storm_frame(preview_camera if preview else _bound))
 	effect.configure(values, textures, cache_tower_light)
 
 

@@ -12,6 +12,8 @@ layout(set=0,binding=9) uniform sampler2D body0;
 layout(set=0,binding=10) uniform sampler2D body1;
 layout(set=0,binding=11) uniform sampler2D body2;
 layout(set=0,binding=12) uniform sampler2D body3;
+layout(set=0,binding=14) uniform sampler2D beamTex;
+layout(set=0,binding=15) uniform sampler2D flashTex;
 
 // A stationary sky in equatorial space. The observer rotates under it.
 vec3 equatorial(vec3 d) {
@@ -201,7 +203,45 @@ vec3 visibleAir(vec3 air) {
     vec3 x=air*f.resolve.x;
     vec3 excess=max(x-.38,vec3(0.));
     vec3 mapped=min(x,vec3(.38))+.61*(1.-exp(-excess/.61));
-    return mix(air,mapped/f.resolve.x,smoothstep(-.025,.135,SUN.y));
+    // A shared shoulder preserves amber colour when just the red channel
+    // would clip. Let the daylight shoulder soften the bright midday aureole.
+    float peak=max(x.r,max(x.g,x.b));
+    float shoulder=.38+.61*(1.-exp(-max(0.,peak-.38)/.61));
+    vec3 twilight=x*min(1.,shoulder/max(.001,peak));
+    mapped=mix(twilight,mapped,smoothstep(.015,.15,SUN.y));
+    return mix(air,mapped/f.resolve.x,smoothstep(-.13,-.06,SUN.y));
+}
+
+// A short, distant bank in world coordinates. Restrict the quadrature to
+// the tangent belt, so clear zenith pixels never enter the density loop.
+vec2 distantBank(vec3 d) {
+    float y=d.y+dot(CAM.xz,d.xz)/RADIUS;
+    float height=altitude(CAM);
+    if (height>1.65 || y<-.005 || y>.165) return vec2(1.,0.);
+    vec2 interval=shell(CAM,d,vec2(1.72,.97));
+    float begin=max(15.,interval.x);
+    float end=min(46.,interval.y);
+    if (end<=begin) return vec2(1.,0.);
+    float stride=(end-begin)/12.;
+    float trans=1., light=0.;
+    for (int i=0;i<12;i++) {
+        float t=begin+stride*(float(i)+.5);
+        vec3 p=CAM+t*d;
+        float h=(altitude(p)-1.72)/.97;
+        vec2 q=p.xz-WIND;
+        float humidity=textureLod(weatherTex,q/31.+vec2(.27,.51),0.).r;
+        if (humidity<.40) continue;
+        vec4 n=textureLod(shapeTex,vec3(q/10.,h*.165+.42),0.);
+        float mass=dot(n,vec4(.48,.31,.15,.06))+.47*(humidity-.5);
+        mass-=.858-.24*f.weatherFX.x+.5*sqr(h-.37);
+        float edge=smoothstep(15.,22.,t)*(1.-smoothstep(34.,46.,t));
+        float rho=sat(6.*mass)*edge*smoothstep(.0,.16,h)*(1.-smoothstep(.72,1.,h));
+        float alpha=1.-exp(-rho*stride*1.75);
+        light+=trans*alpha*h;
+        trans*=1.-alpha;
+    }
+    float fade=smoothstep(0.,.2,f.weatherFX.x)*(1.-smoothstep(1.,1.65,height));
+    return vec2(mix(1.,trans,fade),light*fade);
 }
 
 // Full-resolution discs, thin high clouds and ray-marched clouds share one
@@ -216,29 +256,55 @@ vec3 skyBackground(vec3 d,vec3 air,float volumeT,out vec3 glow) {
         // from collapsing into parallel lines near the horizon.
         float t=sphere(CAM,d,9.6).y;
         vec2 p=(CAM.xz+d.xz*t)/51.-WIND*.027;
-        vec2 warp=textureLod(weatherTex,p*.67,0.).rg-.5;
-        vec2 q=vec2(p.x+.51*p.y,p.y*3.)+.15*warp;
-        vec4 n=textureLod(weatherTex,q,0.);
-        float w=textureLod(weatherTex,q*2.4,0.).a;
-        float cirrus=smoothstep(.43,.97,.65*n.g+.21*n.a+.14*w)
-            *smoothstep(.35,.68,warp.x+.5)*smoothstep(.035,.29,d.y);
+        float cirrus;
+        if (f.acShape.x==2. && f.ac.z>.001) {
+            // Ice streamers follow the wind, perpendicular to the Ac crests.
+            vec2 wind=f.acShape.yz;
+            vec2 along=vec2(dot(p,wind),dot(p,vec2(-wind.y,wind.x)));
+            vec4 humidity=textureLod(weatherTex,along*.64+vec2(.12,.67),0.);
+            vec2 q=along*vec2(.59,3.75)+.34*(humidity.gb-.5);
+            q.y+=.17*sin(2.4*along.x+1.3*along.y);
+            vec4 streak=textureLod(weatherTex,q,0.);
+            float fibres=textureLod(weatherTex,q*vec2(1.6,3.8)+.11*streak.bg,0.).a;
+            cirrus=1.55*smoothstep(.45,.90,.71*streak.g+.29*fibres)
+                  *smoothstep(.39,.65,humidity.r)*smoothstep(.06,.29,d.y);
+        } else {
+            vec2 warp=textureLod(weatherTex,p*.67,0.).rg-.5;
+            vec2 q=vec2(p.x+.51*p.y,p.y*3.)+.15*warp;
+            vec4 n=textureLod(weatherTex,q,0.);
+            float w=textureLod(weatherTex,q*2.4,0.).a;
+            cirrus=smoothstep(.43,.97,.65*n.g+.21*n.a+.14*w)
+                *smoothstep(.35,.68,warp.x+.5)*smoothstep(.035,.29,d.y);
+        }
         highT=exp(-1.25*cirrus*f.layer.w);
     }
-    float trans=volumeT*highT;
+    vec2 bank=f.weatherFX.x>0. ? distantBank(d) : vec2(1.,0.);
+    float trans=volumeT*highT*bank.x;
     float pixel=2.*f.up.w/float(imageSize(scene).y)*clamp(dot(d,f.front.xyz),.62,1.);
     vec3 sky=visibleAir(air)+starlight(d,pixel);
     float angle=length(d-SUN);
     float power=smoothstep(-.026,.025,SUN.y);
+    float screening=1.-.98*stormCover();
     const float solarRadius=.00465;
     float disc=38.*(1.-smoothstep(solarRadius-pixel*.67,solarRadius+pixel*.67,angle));
-    sky+=sun*disc*power;
+    if (disc>0. && f.airModel.x>.5) {
+        // The limb sets progressively. Use the beam through each visible
+        // part of the disc, including a depressed horizon at high altitude.
+        vec3 up=normalize(vec3(CAM.x,RADIUS+CAM.y,CAM.z));
+        float y=dot(d,up);
+        float edge=f.columns.z;
+        float visible=smoothstep(-pixel*.67,pixel*.67,y-edge);
+        vec2 uv=beamUV(max(0.,altitude(CAM)),y,edge,textureSize(beamTex,0));
+        vec3 beam=textureLod(beamTex,uv,0.).rgb;
+        sky+=sun*disc*visible*beam*screening;
+    } else sky+=sun*disc*power*screening;
     sky=satellites(d,sky,air,pixel,trans,glow);
     if (power>.0 && angle<.60) {
         // The physical sky already includes clear-air forward scattering.
-        float overlap=f.airModel.x*smoothstep(-.025,.135,SUN.y)*trans;
-        glow+=sun*power*halo(max(0.,angle-solarRadius),solarRadius,trans,f.corona.x,.85,3.20-2.24*overlap);
+        float overlap=skyBlend()*trans;
+        glow+=sun*power*screening*halo(max(0.,angle-solarRadius),solarRadius,trans,f.corona.x,.85,3.20-2.24*overlap);
     }
-    if (highT>=1.) return sky;
+    if (highT>=1. && bank.x>=1.) return sky;
     // Thin ice clouds see the same irradiance as the volume. They are
     // outside the optically thick regime and get no diffusion boost.
     vec3 dome=texelFetch(lightMap,DOME_PROBE,0).rgb;
@@ -248,7 +314,15 @@ vec3 skyBackground(vec3 d,vec3 air,float volumeT,out vec3 glow) {
     float grazing=afterglow();
     float directional=mix(.58+.44*pow(sat(mu),6.),.12+.87*pow(sat(mu),5.),grazing);
     veil+=sun*directional*day*f.optics.w*(1.-.78*STORM);
-    return mix(veil,sky,highT);
+    sky=mix(veil,sky,highT);
+    if (bank.x<1.) {
+        float lift=bank.y/max(.0001,1.-bank.x);
+        vec3 reflected=mix(dome,rim,.5)*(.44+.42*lift);
+        reflected+=sun*(.14+1.25*lift)*day*(1.-.74*STORM);
+        vec3 distant=mix(visibleAir(air),reflected,.62);
+        sky=mix(distant,sky,bank.x);
+    }
+    return sky;
 }
 
 
@@ -330,7 +404,7 @@ vec3 reflectedSky(vec3 p,vec3 d) {
     float fade=1.-smoothstep(.48,.51,max(abs(uv.x-.5),abs(uv.y-.5)));
     vec3 reflectedAir=visibleAir(atmosphere(reflected));
     vec3 color=reflectedAir;
-    vec4 c=protectHighlights(textureLod(clouds,uv,0.));
+    vec4 c=lowestBase()<FAR ? protectHighlights(textureLod(clouds,uv,0.)) : vec4(0.,0.,0.,1.);
     vec3 haloLight=vec3(0.);
     if (f.options.x<.5 && fade>0.) {
         color=satellites(reflected,color,color,.004,clamp(c.a,0.,1.),haloLight);
@@ -341,14 +415,83 @@ vec3 reflectedSky(vec3 p,vec3 d) {
     return spec*(.025+specular*ridge*fade)*pow(1.-sat(reflected.y),3.);
 }
 
+float channelNoise(float t,float seed) {
+    vec2 k=floor(t)+vec2(0.,1.)+seed;
+    vec2 r=fract(k*.1031);
+    r*=r+33.33;
+    r=fract(r*(r+r))-.5;
+    return mix(r.x,r.y,fract(t));
+}
+
+float leader(float t,float seed) {
+    return .32*channelNoise(t*4.,seed)+.13*channelNoise(t*11.,seed+63.)
+          +.056*channelNoise(t*32.,seed+11.)+.026*channelNoise(t*81.,seed+92.)
+          +.013*channelNoise(t*151.,seed+39.);
+}
+
+float channelLight(float width,float dx,float pixel) {
+    float r=max(width,pixel*.58);
+    return min(1.,width/r)*exp(-sqr(dx/r))+.085*exp(-abs(dx)/(.009+pixel));
+}
+
+// The discharge plane is anchored at inception. The angular footprint
+// controls line filtering as the camera moves, even at half cloud resolution.
+vec3 discharge(vec3 d,float dist,vec2 uv,vec4 cloud,float front,float gate) {
+    vec3 toStorm=f.strike.xyz-CAM;
+    vec2 axis=f.strikeAxis.xy;
+    float den=dot(axis,d.xz);
+    float span=f.strike.w;
+    vec3 tint=vec3(.55,.69,1.);
+    float glow=f.weatherFX.y;
+    float scattered=textureLod(flashTex,uv,0.).r*gate;
+    vec3 light=glow*scattered*tint;
+    if (dist<FAR) {
+        vec3 v=(d*dist-toStorm)/span;
+        light+=tint*(.14*glow/(1.+dot(v,v)))*cloud.a;
+    }
+    if (abs(den)<.01) return light;
+    float t=dot(toStorm.xz,axis)/den;
+    if (t<=0. || t>=dist) return light;
+    vec3 local=(t*d-toStorm)/span;
+    float x=dot(local.xz,vec2(-axis.y,axis.x));
+    float h=.42-local.y;
+    if (abs(x)>.95 || h<0. || h>1.16) return light;
+    float seed=f.weatherFX.w;
+    float pixel=2.*f.up.w*t/(span*float(imageSize(scene).y));
+    float lean=channelNoise(2.2,seed+36.)*.68;
+    float spine=leader(h,seed)+lean*(h-.5);
+    float end=smoothstep(0.,.12,h)*(1.-smoothstep(.83,1.03,h));
+    float energy=channelLight(.0032,x-spine,pixel)*end;
+    for (int i=0;i<6;i++) {
+        float k=float(i);
+        float fork=.20+k*.112+.085*channelNoise(k,seed+18.);
+        float reach=.27+.32*channelNoise(k,seed+27.);
+        float u=(h-fork)/reach;
+        if (u<=0. || u>=1.) continue;
+        float side=(i&1)==0 ? -1. : 1.;
+        float start=leader(fork,seed)+lean*(fork-.5);
+        float branch=start+side*u*(.19+.21*channelNoise(k,seed+82.));
+        branch+=.50*(leader(h,seed+7.+k)-leader(fork,seed+7.+k));
+        energy+=.38*(1.-u)*channelLight(.0016,x-branch,pixel);
+    }
+    // Only a diffuse trace escapes through a dense foreground cloud.
+    float trans=mix(1.,cloud.a,smoothstep(-.12,.45,t-front));
+    vec3 core=vec3(.73,.80,1.)*energy*4.8;
+    float bloom=exp(-abs(x-spine)*26.)*end;
+    return light+f.weatherFX.z*(trans*core+tint*.28*bloom*mix(.12,1.,trans));
+}
+
 void main() {
     ivec2 id=ivec2(gl_GlobalInvocationID.xy);
     ivec2 size=imageSize(scene);
     if (any(greaterThanEqual(id,size))) return;
     vec2 uv=(vec2(id)+.5)/vec2(size);
     vec3 d=ray(uv);
-    vec3 air=atmosphere(d);
     float z=texelFetch(sceneDepth,id,0).r;
+    bool clearSky=lowestBase()>=FAR;
+    bool needsAir=z>0. ? f.options.y>.5 : f.options.x<.5;
+    if (clearSky && !needsAir && (z<=0. || f.sun.w<.5)) return;
+    vec3 air=needsAir ? atmosphere(d) : vec3(0.);
     vec3 background=imageLoad(scene,id).rgb;
     vec3 glow=vec3(0.);
     float dist=FAR;
@@ -369,13 +512,18 @@ void main() {
             background=mix(mist,surface,clear);
         }
     }
-    vec4 c=reconstructClouds(uv);
+    vec4 c=clearSky ? vec4(0.,0.,0.,1.) : reconstructClouds(uv);
     if (z<=0. && f.options.x<.5) background=skyBackground(d,air,c.a,glow);
+    if (clearSky) {
+        imageStore(scene,id,vec4(background+glow,1.));
+        return;
+    }
     vec2 firstVeil=textureLod(distances,uv,0.).ga;
     // A diffuse altostratus deck softens the corona more than broken puffs.
     // The direct disk is still attenuated only by the integrated transmission.
     glow*=1.-.83*sat(firstVeil.y);
     float gate=z>0.?smoothstep(-.025,.025,dist-firstVeil.x):1.;
     vec3 result=mix(background,c.rgb+background*c.a,gate)+glow+shafts(d,dist,vec2(id));
+    if (f.weatherFX.y>0.) result+=discharge(d,dist,uv,c,firstVeil.x,gate);
     imageStore(scene,id,vec4(result,1.));
 }
