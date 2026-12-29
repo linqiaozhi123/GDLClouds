@@ -311,19 +311,50 @@ func _update_atmosphere(list: int, state: PackedFloat32Array, origin: Vector3) -
 
 
 func _shadow_changed(state: PackedFloat32Array, camera: Vector3, clear_sky: bool) -> bool:
-	# The atlas and both irradiance probes are in world space. Ignore camera
-	# rotation, jitter, the star clock and postprocessing, but never lag wind.
+	# Projected cascades and vertical columns are snapped world-space fields.
+	# Translating the camera inside a texel does not change their contents.
 	var key := state.slice(0, 3)
+	var p := camera * .001
+	var altitude := p.y + (p.x*p.x + p.z*p.z) / (2. * 6371.)
+	var up := Vector3(p.x, 6371. + p.y, p.z).normalized()
+	var local_sun_y := up.dot(Vector3(state[0], state[1], state[2]))
+	# The sky probes use a local spherical horizon. Retain their precision
+	# independently of the much coarser ground-shadow texel centres.
+	key.append_array(PackedFloat32Array([
+		floorf(altitude * 1000.), floorf(local_sun_y * 10000.)]))
 	if clear_sky:
-		key.append_array(PackedFloat32Array([state[16], state[124]]))
+		key.append_array(state.slice(16, 19))
+		key.append_array(state.slice(23, 24))
+		key.append_array(state.slice(111, 116))
+		key.append_array(state.slice(124, 125))
 		key.append_array(state.slice(129, 132))
+		key.append_array(state.slice(137))
+		return _store_shadow_key(key)
 	else:
 		key.append_array(state.slice(4, 17))
 		key.append_array(state.slice(33, 37))
 		key.append_array(state.slice(109, 132))
-	key.append_array(PackedFloat32Array([state[18], state[20], state[23], camera.x, camera.y, camera.z]))
-	if state.size() >= 141:
-		key.append_array(state.slice(137))
+	# The near light map, far cascade and vertical columns each have their own
+	# snapped centre. Update only after the camera or its projected sunlight
+	# actually crosses one of these grid boundaries.
+	var source := Vector3(state[0], state[1], state[2])
+	if state[1] < -.093:
+		source = Vector3(state[33], state[34], state[35])
+	var offset := .5 * state[12] / maxf(.075, source.y)
+	var center := Vector2(p.x + source.x*offset, p.z + source.z*offset)
+	center = Vector2(floorf(center.x*16.)/16., floorf(center.y*16.)/16.)
+	var outer_pitch := 192. / 256.
+	var outer := Vector2(floorf(center.x/outer_pitch)*outer_pitch,
+			floorf(center.y/outer_pitch)*outer_pitch)
+	var column_pitch := 48. / 254.
+	var column := Vector2(floorf(p.x/column_pitch)*column_pitch,
+			floorf(p.z/column_pitch)*column_pitch)
+	key.append_array(PackedFloat32Array([center.x, center.y, outer.x, outer.y, column.x, column.y]))
+	key.append_array(state.slice(137))
+	return _store_shadow_key(key)
+
+
+func _store_shadow_key(key: PackedFloat32Array) -> bool:
 	if key == _shadow_key:
 		return false
 	_shadow_key = key
