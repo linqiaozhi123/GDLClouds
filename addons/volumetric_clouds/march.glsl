@@ -34,11 +34,11 @@ LightPath towerLight(vec3 p,float rho,vec3 lightDir,float jitter,float detail,fl
     float variance=max(0.,v.a-v.r*v.r);
     float trust=1.-smoothstep(.02,.22,variance);
     float phi=v.g*mix(.45,1.,trust)*smoothstep(.0,.22,v.b+mid);
-    LightPath cached=LightPath(tau,vec2(phi,0.),rho,1.);
+    LightPath cached=LightPath(tau,phi);
     if (blend<1.) {
         LightPath full=selfDepth(p,rho,f.ac,lightDir,jitter,true,detail,column);
         cached.tau=mix(full.tau,tau,blend);
-        cached.deposits=mix(full.deposits,cached.deposits,blend);
+        cached.phi=mix(full.phi,phi,blend);
     }
     return cached;
 }
@@ -64,20 +64,13 @@ vec3 lighting(float mu,float phase,float rho,LightPath path,float occluderTau,
     float edge=mix(.39,1.06,1.-exp(-rho*5.));
     edge=mix(edge,1.,smoothstep(.34,.99,mu));
     float forward=(first+few)*edge*exp(-occluderTau);
-    float phi=max(0.,path.deposits.x-path.deposits.y);
-    // A finite column loses photons through open boundaries. Bound
-    // the gain when the optical depth exceeds the sampled light path.
+    float phi=path.phi;
+    // Increase fill at intermediate depths, with a soft ceiling in dense
+    // cores. The full path (including disconnected banks) still occludes.
     float escape=1./(1.+.058*path.tau);
-    float diffuse=f.solarTint.w*.225*phi/(1.+.72*phi)*escape;
+    float diffuse=f.solarTint.w*.42*phi/(1.+1.24*phi)*escape;
     diffuse*=smoothstep(.0,.22,rho)*exp(-.35*occluderTau);
     return sky+incident*forward+diffuseSource*diffuse;
-}
-vec3 otherLayers(vec3 pos) {
-    if (f.ac.z+f.stratus.z<=.001 || !litColumns()) return vec3(0.);
-    vec3 columns=lightColumns(columnsTex,pos).gba;
-    vec3 below=1.-smoothstep(vec3(BASE,f.ac.x,f.stratus.x),
-        vec3(BASE+HEIGHT,f.ac.x+f.ac.y,f.stratus.x+f.stratus.y),vec3(altitude(pos)));
-    return columns*below;
 }
 
 struct Radiance {
@@ -99,6 +92,10 @@ void marchSegment(inout Radiance result, vec2 interval, int mask, vec3 d, vec3 a
     bool stratus=(mask&4)!=0;
     bool towers=ac && f.acShape.x>3.5;
     bool towerOnly=mask==2 && towers;
+    // Only turrets also consume their own projected shadow. The other
+    // single-layer modes get all their self-shadowing from the light ray.
+    bool crossShadow=litColumns() && (towers || (low && (f.ac.z>.001 || f.stratus.z>.001))
+        || (ac && (f.cloud.x>.001 || f.stratus.z>.001)) || (stratus && (f.cloud.x>.001 || f.ac.z>.001)));
     bool direct=f.optics.w>0. && (SUN.y>-.093 || f.moonlight.w>0.);
     vec3 lightDir=directSource();
     float focus=smoothstep(.976,.999,mu);
@@ -200,7 +197,7 @@ void marchSegment(inout Radiance result, vec2 interval, int mask, vec3 d, vec3 a
             // When layers intersect, add absorption per metre and weight each
             // source by that medium's share. Never composite whole slabs twice.
             vec3 share=sigma/extinction;
-            vec3 shadow=otherLayers(pos);
+            vec3 shadow=crossShadow ? depthAbove(readColumns(columnsTex,projectColumn(pos)),y) : vec3(0.);
             vec3 column=skyColumns(pos,rho);
             vec3 overhead=column*(1.-smoothstep(vec3(.04),vec3(.81),h));
             float skyDepth=dot(overhead,vec3(1.));
@@ -281,10 +278,10 @@ void marchSegment(inout Radiance result, vec2 interval, int mask, vec3 d, vec3 a
             }
             // Air changes radiance, never the cloud's optical depth. Only
             // taper extinction in the outer guard band of the ray budget.
-            float clear=airTransmission(t,y,d.y);
+            vec3 clear=airTransmission(t,y,d.y);
             // Past several optical depths the path source converges to
             // the background radiance. Avoid a dark cutout at the horizon.
-            float horizon=(1.-smoothstep(.012,.29,clear))*(1.-.78*sunset*vivid);
+            float horizon=(1.-smoothstep(.012,.29,luminance(clear)))*(1.-.78*sunset*vivid);
             L=mix(mix(mist,air,horizon),L,clear);
             extinction*=1.-smoothstep(.80*f.quality.z,f.quality.z,t);
             float segment=min(ds, interval.y-t+ds*jitter);

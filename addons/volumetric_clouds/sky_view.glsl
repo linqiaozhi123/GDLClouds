@@ -4,12 +4,7 @@
 #include "res://addons/volumetric_clouds/common.glslinc"
 layout(set=0,binding=4,rgba16f) uniform restrict writeonly image2D skyOut;
 layout(set=0,binding=5) uniform sampler2D beamTex;
-
-vec3 sunlightAt(float h,float mu) {
-    float edge=horizonCos(h);
-    if (mu<edge) return vec3(0.);
-    return textureLod(beamTex,beamUV(h,mu,edge,textureSize(beamTex,0)),0.).rgb;
-}
+layout(set=0,binding=6) uniform sampler2D multipleTex;
 
 // Sky-view radiance depends on the view elevation and the azimuth relative
 // to the sun. Rotating the camera never requires another integration.
@@ -37,15 +32,15 @@ void main() {
         float mid=.5*(t+next);
         float sampleH=pathHeight(h,y,mid);
         float solarCos=((RADIUS+h)*sunY+mid*mu)/(RADIUS+sampleH);
-        vec3 sun=sunlightAt(sampleH,solarCos);
+        vec3 sun=sunlightAt(beamTex,sampleH,solarCos);
         vec3 profile=airProfile(sampleH);
         vec3 rayleigh=molecules()*profile.x;
-        float mie=.91*aerosol()*profile.y;
+        float mie=MIE_ALBEDO*aerosol()*profile.y;
         vec3 sigma=airOpticalDepth(profile);
         vec3 trans=exp(-sigma*(next-t));
-        // A broad diffuse term approximates scattered sky and ground return.
-        // Direct illumination uses the full spectral path towards the sun.
-        vec3 diffuse=vec3(.006,.012,.023)*smoothstep(-.08,.34,solarCos)*exp(-sampleH*.055);
+        // Indirect light reaches samples inside the planet's shadow too.
+        vec2 uv=multipleUV(sampleH,solarCos,textureSize(multipleTex,0));
+        vec3 diffuse=textureLod(multipleTex,uv,0.).rgb*AIR_SCATTER;
         vec3 source=sun*(phaseR*rayleigh+phaseM*mie)+diffuse*(rayleigh+mie);
         radiance+=transmission*source*(1.-trans)/max(vec3(1e-8),sigma);
         transmission*=trans;

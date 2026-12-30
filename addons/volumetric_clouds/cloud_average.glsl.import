@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://cjn8hqjhfmgpa"
+path="res://.godot/imported/cloud_average.glsl-89738e3e37973bbd8e75fb949cc7725f.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/cloud_average.glsl"
+dest_files=["res://.godot/imported/cloud_average.glsl-89738e3e37973bbd8e75fb949cc7725f.res"]
+
+[params]
+

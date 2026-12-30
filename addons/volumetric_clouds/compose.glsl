@@ -14,6 +14,7 @@ layout(set=0,binding=11) uniform sampler2D body2;
 layout(set=0,binding=12) uniform sampler2D body3;
 layout(set=0,binding=14) uniform sampler2D beamTex;
 layout(set=0,binding=15) uniform sampler2D flashTex;
+layout(set=0,binding=17) uniform sampler2D shaftSums;
 
 // A stationary sky in equatorial space. The observer rotates under it.
 vec3 equatorial(vec3 d) {
@@ -214,16 +215,16 @@ vec3 visibleAir(vec3 air) {
 
 // A short, distant bank in world coordinates. Restrict the quadrature to
 // the tangent belt, so clear zenith pixels never enter the density loop.
-vec2 distantBank(vec3 d) {
+vec3 distantBank(vec3 d) {
     float y=d.y+dot(CAM.xz,d.xz)/RADIUS;
     float height=altitude(CAM);
-    if (height>1.65 || y<-.005 || y>.165) return vec2(1.,0.);
+    if (height>1.65 || y<-.005 || y>.165) return vec3(1.,0.,0.);
     vec2 interval=shell(CAM,d,vec2(1.72,.97));
     float begin=max(15.,interval.x);
     float end=min(46.,interval.y);
-    if (end<=begin) return vec2(1.,0.);
+    if (end<=begin) return vec3(1.,0.,0.);
     float stride=(end-begin)/12.;
-    float trans=1., light=0.;
+    float trans=1., light=0., distanceSum=0.;
     for (int i=0;i<12;i++) {
         float t=begin+stride*(float(i)+.5);
         vec3 p=CAM+t*d;
@@ -238,10 +239,12 @@ vec2 distantBank(vec3 d) {
         float rho=sat(6.*mass)*edge*smoothstep(.0,.16,h)*(1.-smoothstep(.72,1.,h));
         float alpha=1.-exp(-rho*stride*1.75);
         light+=trans*alpha*h;
+        distanceSum+=trans*alpha*t;
         trans*=1.-alpha;
     }
     float fade=smoothstep(0.,.2,f.weatherFX.x)*(1.-smoothstep(1.,1.65,height));
-    return vec2(mix(1.,trans,fade),light*fade);
+    // Use one opacity-weighted distance for the air in front of the bank.
+    return vec3(mix(1.,trans,fade),light*fade,distanceSum/max(1e-6,1.-trans));
 }
 
 // Full-resolution discs, thin high clouds and ray-marched clouds share one
@@ -250,11 +253,12 @@ vec3 skyBackground(vec3 d,vec3 air,float volumeT,out vec3 glow) {
     float mu=dot(d,SUN);
     float day=daylight();
     vec3 sun=sunColor();
-    float highT=1.;
+    float highT=1., iceDistance=0.;
     if (d.y>.035 && f.layer.w>0. && altitude(CAM)<9.6) {
         // Intersect a thin ice layer at 9.6 km. Curvature stops the pattern
         // from collapsing into parallel lines near the horizon.
         float t=sphere(CAM,d,9.6).y;
+        iceDistance=t;
         vec2 p=(CAM.xz+d.xz*t)/51.-WIND*.027;
         float cirrus;
         if (f.acShape.x==2. && f.ac.z>.001) {
@@ -278,7 +282,7 @@ vec3 skyBackground(vec3 d,vec3 air,float volumeT,out vec3 glow) {
         }
         highT=exp(-1.25*cirrus*f.layer.w);
     }
-    vec2 bank=f.weatherFX.x>0. ? distantBank(d) : vec2(1.,0.);
+    vec3 bank=f.weatherFX.x>0. ? distantBank(d) : vec3(1.,0.,0.);
     float trans=volumeT*highT*bank.x;
     float pixel=2.*f.up.w/float(imageSize(scene).y)*clamp(dot(d,f.front.xyz),.62,1.);
     vec3 sky=visibleAir(air)+starlight(d,pixel);
@@ -314,38 +318,69 @@ vec3 skyBackground(vec3 d,vec3 air,float volumeT,out vec3 glow) {
     float grazing=afterglow();
     float directional=mix(.58+.44*pow(sat(mu),6.),.12+.87*pow(sat(mu),5.),grazing);
     veil+=sun*directional*day*f.optics.w*(1.-.78*STORM);
+    if (highT<1. && f.airModel.x>.5)
+        veil=mix(visibleAir(air),veil,airTransmission(iceDistance,9.6,d.y));
     sky=mix(veil,sky,highT);
     if (bank.x<1.) {
         float lift=bank.y/max(.0001,1.-bank.x);
         vec3 reflected=mix(dome,rim,.5)*(.44+.42*lift);
         reflected+=sun*(.14+1.25*lift)*day*(1.-.74*STORM);
-        vec3 distant=mix(visibleAir(air),reflected,.62);
+        vec3 clear=f.airModel.x>.5 ? airTransmission(bank.z,altitude(CAM+d*bank.z),d.y) : vec3(.62);
+        vec3 distant=mix(visibleAir(air),reflected,clear);
         sky=mix(distant,sky,bank.x);
     }
     return sky;
 }
 
 
-float sunlight(vec3 pos) {
-    return lightColumns(lightMap,pos).r;
+// Filter only the penumbra, using the angular diameter of the sun.
+// Preserve the ambient part of an already lit opaque scene.
+float surfaceShadow(vec3 p) {
+    float strength=projectedLight()*f.optics.y;
+    if (strength<=0.) return 0.;
+    float h=altitude(p);
+    vec2 q=projectColumn(p);
+    vec4 column=readColumns(lightMap,q);
+    float lit=cloudTransmission(column,h);
+    vec3 source=directSource();
+    float path=max(0.,lowestBase()-h)/max(.075,source.y);
+    float radius=clamp(.00465*path,.022,.13);
+    if (f.quality.y>4.) {
+        vec2 x=vec2(radius,0.);
+        vec2 y=x.yx;
+        float sum=cloudTransmission(readColumns(lightMap,q+x),h)
+                 +cloudTransmission(readColumns(lightMap,q-x),h)
+                 +cloudTransmission(readColumns(lightMap,q+y),h)
+                 +cloudTransmission(readColumns(lightMap,q-y),h);
+        lit=(2.*lit+sum)/6.;
+    }
+    return (1.-lit)*min(.90,strength);
 }
 
-vec3 shafts(vec3 d,float dist,vec2 pixel) {
-    float base=lowestBase();
-    if (SUN.y<=.015 || CAM.y>=base || base>=FAR || f.optics.y<=0.) return vec3(0.);
-    float limit=min(min(12.,dist),(base-CAM.y)/max(.01,d.y));
-    float phase=pow(sat(dot(d,SUN)),7.);
-    float jitter=fract(52.982*fract(dot(pixel,vec2(.06711056,.00583715))));
-    float lit=0.;
-    // Outside the forward lobe the shafts contribute only a faint airlight.
-    // Keep the full quadrature near the sun, use fewer taps for side light.
-    int count=int(mix(7.,20.,smoothstep(.01,.54,phase))*(f.quality.y>4. ? 1. : .5)+.5);
-    for (int i=0; i<count; i++) {
-        lit+=sunlight(CAM+d*((float(i)+jitter)*limit/float(count)));
-    }
-    lit/=float(count);
-    float strength=smoothstep(.015,.16,SUN.y)*(1.-STORM)*HAZE*f.optics.y;
-    return sunColor()*strength*(.045+.53*phase)*(1.-exp(-.19*limit))*lit;
+// Read the same signed integral at the full-resolution receiver and
+// separately at the first cloud for partially transparent silhouettes.
+float shaftAt(vec4 sums,float u) {
+    const vec4 starts=vec4(0.,SHAFT_ENDS.xyz);
+    vec4 w=clamp((u-starts)/(SHAFT_ENDS-starts),0.,1.);
+    return dot(sums,w-vec4(w.yzw,0.));
+}
+
+vec3 cloudShafts(vec3 d,vec2 uv,float dist,float front,float opacity,vec3 color) {
+    if (SUN.y<=.015 || f.optics.y<=0. || f.strikeAxis.z<=0. || STORM>=1.) return color;
+    vec2 interval=shaftInterval(d);
+    if (dist<=interval.x || interval.y-interval.x<=.001) return color;
+    float invRange=1./(interval.y-interval.x);
+    vec4 sums=textureLod(shaftSums,uv,0.);
+    float contrast=mix(shaftAt(sums,(dist-interval.x)*invRange),
+                       shaftAt(sums,(min(front,dist)-interval.x)*invRange),opacity);
+    float mu=sat(dot(d,SUN));
+    float phase=.036+.23*pow(mu,5.)+.14*pow(mu,25.);
+    float gain=phase*HAZE*f.optics.y*f.strikeAxis.z*(1.-STORM)*smoothstep(.015,.17,SUN.y);
+    float beam=contrast*gain;
+    // A gap can add directional light, while a covered region only trims a
+    // small part of the diffuse return. Keep shafts from crushing receivers.
+    float loss=min(0.,beam);
+    return color+sunColor()*max(0.,beam)+color*(.16*loss/(.16+abs(loss)));
 }
 
 // RGB stores integrated light and A stores *transmission*. Apply the
@@ -384,6 +419,51 @@ vec4 reconstructClouds(vec2 uv) {
     return protectHighlights(c);
 }
 
+// Use the solar disc for visibility. The direction reflected by an individual
+// ripple can land in a patch of clear sky even when the sun is behind a ridge.
+float waterSunVisibility(vec3 p) {
+    float z=dot(SUN,f.front.xyz);
+    vec2 xy=vec2(dot(SUN,f.right.xyz)/f.right.w,-dot(SUN,f.up.xyz)/f.up.w);
+    vec2 uv=.5+.5*xy/max(.01,z);
+    float frame=1.-smoothstep(.46,.50,max(abs(uv.x-.5),abs(uv.y-.5)));
+    float visible=0.;
+    if (frame>0. && z>0.) {
+        vec2 radius=.0014/(z*vec2(f.right.w,f.up.w));
+        for (int i=0;i<4;i++) {
+            vec2 tap=uv+radius*vec2((i&1)==0 ? -1. : 1.,i<2 ? -1. : 1.);
+            visible+=.25*(1.-step(1e-7,textureLod(sceneDepth,tap,0.).r));
+        }
+        if (lowestBase()<FAR) visible*=sat(textureLod(clouds,uv,0.).a);
+    }
+    // Off screen, avoid guessing whether a low sun clears the horizon.
+    float light=mix(smoothstep(.18,.45,SUN.y),visible,frame);
+    if (lowestBase()<FAR && SUN.y>.015)
+        light=min(light,cloudTransmission(readColumns(lightMap,projectColumn(p)),altitude(p)));
+    return light*(1.-stormCover());
+}
+
+vec3 waterGlint(vec3 p,vec3 d,vec2 slope) {
+    if (SUN.y<=0. || f.options.x>.5) return vec3(0.);
+    // Slope required to reflect sunlight straight into the camera.
+    vec2 target=(SUN.xz-d.xz)/(SUN.y-d.y);
+    if (dot(target,target)>.16) return vec3(0.);
+    float light=waterSunVisibility(p);
+    if (light<=0.) return vec3(0.);
+    // Filter subpixel waves into a broader, dimmer highlight at grazing angles.
+    float footprintM=2000.*f.up.w*length(p-CAM)/(float(imageSize(scene).y)*max(.01,-d.y));
+    float detail=1.-smoothstep(.25,2.5,footprintM);
+    vec2 chop=textureLod(weatherTex,p.xz*vec2(1.7,4.3)-WIND*.18,0.).gb-.5;
+    vec2 fine=textureLod(weatherTex,p.xz*vec2(11.,27.)+WIND*.41,0.).ra-.5;
+    float mid=1.-smoothstep(2.,12.,footprintM);
+    vec2 delta=target-slope-vec2(.17,.23)*chop*mid-vec2(.19,.28)*fine*detail;
+    float sharpness=mix(160.,390.,detail);
+    float lobe=exp(-dot(delta,delta)*sharpness)*(sharpness/300.);
+    vec3 beam=vec3(1.);
+    if (f.airModel.x>.5)
+        beam=textureLod(beamTex,beamUV(0.,SUN.y,0.,textureSize(beamTex,0)),0.).rgb;
+    return sunColor()*beam*(light*lobe*2.6*smoothstep(0.,.05,SUN.y));
+}
+
 // A small screen-space sky reflection for horizontal, opaque sea-level water.
 vec3 reflectedSky(vec3 p,vec3 d) {
     vec2 waves=textureLod(weatherTex,p.xz*vec2(.25,.74)-WIND*.07,0.).ga-.5;
@@ -412,7 +492,7 @@ vec3 reflectedSky(vec3 p,vec3 d) {
     vec3 spec=mix(reflectedAir,c.rgb+c.a*color+haloLight,fade);
     float ridge=1.-step(.0000001,textureLod(sceneDepth,uv,0.).r);
     float specular=.17+sunset*mix(-.024,.36,clearTwilight());
-    return spec*(.025+specular*ridge*fade)*pow(1.-sat(reflected.y),3.);
+    return spec*(.025+specular*ridge*fade)*pow(1.-sat(reflected.y),3.)+waterGlint(p,d,slope);
 }
 
 float channelNoise(float t,float seed) {
@@ -498,18 +578,16 @@ void main() {
     if (z>0.) {
         dist=linearDistance(z,d);
         vec3 p=CAM+d*dist;
-        float shadow=0.;
-        if (lowestBase()<FAR && f.optics.y>0.)
-            shadow=(1.-sunlight(p))*f.optics.y*projectedLight();
+        float shadow=clearSky ? 0. : surfaceShadow(p);
         vec3 surface=background*(1.-shadow);
         if (f.sun.w>.5 && abs(p.y)<.0005 && d.y<0.) surface=surface*(1.-.63*afterglow())+reflectedSky(p,d);
         background=surface;
         if (f.options.y>.5) {
-            float clear=airTransmission(dist,altitude(p),d.y);
+            vec3 clear=airTransmission(dist,altitude(p),d.y);
             vec3 dome=texelFetch(lightMap,DOME_PROBE,0).rgb;
             vec3 rim=texelFetch(lightMap,RIM_PROBE,0).rgb;
-            vec3 mist=mix(air,pathRadiance(air,d,dome,rim),smoothstep(.012,.29,clear));
-            background=mix(mist,surface,clear);
+            vec3 mist=mix(air,pathRadiance(air,d,dome,rim),smoothstep(.012,.29,luminance(clear)));
+            background=mix(visibleAir(mist),surface,clear);
         }
     }
     vec4 c=clearSky ? vec4(0.,0.,0.,1.) : reconstructClouds(uv);
@@ -523,7 +601,8 @@ void main() {
     // The direct disk is still attenuated only by the integrated transmission.
     glow*=1.-.83*sat(firstVeil.y);
     float gate=z>0.?smoothstep(-.025,.025,dist-firstVeil.x):1.;
-    vec3 result=mix(background,c.rgb+background*c.a,gate)+glow+shafts(d,dist,vec2(id));
+    vec3 result=mix(background,c.rgb+background*c.a,gate);
+    result=cloudShafts(d,uv,dist,firstVeil.x,gate*(1.-c.a),result)+glow;
     if (f.weatherFX.y>0.) result+=discharge(d,dist,uv,c,firstVeil.x,gate);
     imageStore(scene,id,vec4(result,1.));
 }

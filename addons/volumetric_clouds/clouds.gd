@@ -180,6 +180,8 @@ enum Preset { DAY, GOLDEN_HOUR, SUNSET, STORM, CLOUD_SEA, ALTOCUMULUS, ALTOSTRAT
 		notify_property_list_changed()
 ## 调整日间天空和云层接收到的漫射天光。不改变日轮、太阳灯或场景环境曝光。
 @export_range(.25, 2., .01) var sky_energy := 1.
+## 大气中反复散射的间接天光。1 使用估算值，0 只保留单次散射。独立于云内漫射和空气消光。
+@export_range(0., 2., .01) var air_multiple_scattering := 1.
 ## 空气分子相对密度。增大会强化瑞利散射，尤其影响远离太阳的蓝天。
 @export_range(.5, 1.5, .01) var rayleigh_density := 1.
 ## 气溶胶前向散射的集中程度。数值越大，太阳附近的亮区越集中。
@@ -188,8 +190,10 @@ enum Preset { DAY, GOLDEN_HOUR, SUNSET, STORM, CLOUD_SEA, ALTOCUMULUS, ALTOSTRAT
 @export_range(.2, 2., .01) var haze := .76
 ## 气溶胶浓度降至地面约 37% 的高度。降低此值能让云顶更清晰，升高则让薄霾延伸到中云。独立于天气文件。
 @export_range(250., 4000., 10., "suffix:m") var haze_height := 1150.
-## 云层对不透明表面的投影和云隙光强度。
+## 地面云影和云隙光的总强度。设为 0 时同时关闭这两项。
 @export_range(0., 1., .01) var shadow_strength := .56
+## 单独调整云缝投下的光束，0 仅关闭光束。随节点保存，切换天气时保留。
+@export_range(0., 2., .01) var shaft_strength := 1.
 ## 加深云层并降低天空饱和度。
 @export_range(0., 1., .01) var storm := 0.0
 ## 云内闪光与分支电弧的亮度。设为 0 禁用闪电。仅在有低云时生效。
@@ -288,7 +292,7 @@ func append_moon() -> Array[Moon]:
 func _validate_property(property: Dictionary) -> void:
 	var hide := false
 	match property.name:
-		"sky_energy", "rayleigh_density", "mie_anisotropy":
+		"sky_energy", "air_multiple_scattering", "rayleigh_density", "mie_anisotropy":
 			hide = atmosphere_mode != 0
 		"location":
 			hide = time_mode == Clock.MANUAL
@@ -391,7 +395,7 @@ func _storm_frame(view: Camera3D) -> PackedFloat32Array:
 		_reset_storm()
 	return PackedFloat32Array([distant_clouds, glow, channel, _strike_seed,
 		_strike_origin.x, _strike_origin.y, _strike_origin.z, minf(2.5,thickness*.00062),
-		_strike_axis.x, _strike_axis.y, 0., 0.])
+		_strike_axis.x, _strike_axis.y, shaft_strength, air_multiple_scattering])
 
 
 func _direction(azimuth: float, elevation: float) -> Vector3:

@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://bqwwqwtv2cnwg"
+path="res://.godot/imported/multi_scatter.glsl-1580ffdc67b8972ac4e61427f99313db.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/multi_scatter.glsl"
+dest_files=["res://.godot/imported/multi_scatter.glsl-1580ffdc67b8972ac4e61427f99313db.res"]
+
+[params]
+

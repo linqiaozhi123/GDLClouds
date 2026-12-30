@@ -20,6 +20,5 @@ void main() {
     vec2 sampleUV=(vec2(512.,258.)+(q+.5)*COLUMN_SIZE)/vec2(textureSize(columnsTex,0));
     float column=textureLod(columnsTex,sampleUV,0.).g;
     LightPath path=selfDepth(p,rho,f.ac,directSource(),.5,true,0.,column);
-    float phi=max(0.,path.deposits.x-path.deposits.y);
-    imageStore(volumeOut,id,vec4(exp(-.5*path.tau),phi,rho,exp(-path.tau)));
+    imageStore(volumeOut,id,vec4(exp(-.5*path.tau),path.phi,rho,exp(-path.tau)));
 }

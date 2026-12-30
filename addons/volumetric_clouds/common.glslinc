@@ -40,7 +40,7 @@ layout(set=0, binding=0, std140) uniform Frame {
     vec4 columns;     // vertical column centre, horizon cosine and elevation
     vec4 weatherFX;   // distant clouds, flash, channel strength, event seed
     vec4 strike;      // world-space discharge centre and length in km
-    vec4 strikeAxis;  // horizontal normal fixed at discharge time
+    vec4 strikeAxis;  // xy discharge normal, z cloud shaft gain, w air multiple scattering
 } f;
 
 layout(set=0, binding=1) uniform sampler3D shapeTex;
@@ -56,6 +56,7 @@ layout(set=0, binding=16) uniform sampler2D regionTex;
 #define SCALE f.layer.z
 #define STORM f.optics.z
 #define HAZE f.optics.x
+#define AIR_SCATTER f.strikeAxis.w
 const float RADIUS = 6371.0;
 const float FAR = 1000.;
 const float SHADOW_SPAN = 32.;
@@ -74,12 +75,17 @@ float projectedLight() {
     float moon=lunarLight();
     return max(smoothstep(.015,.125,SUN.y),moon*smoothstep(0.,.10,f.moonTint.w));
 }
-// Keep the projection and the integration on the same curved layer even
-// when the light grazes it. Use a common tangent below the shadow cutoff.
+// Outward crossing of altitude(p + dir*t) = altitude(p) + rise. If a
+// grazing ray misses a boundary, clamp it to the minimum altitude. A ray
+// missing both boundaries then has zero path length through the layer.
 float layerDistance(vec3 p,vec3 dir,float rise) {
-    float slope=max(.055,dir.y+dot(p.xz,dir.xz)/RADIUS);
+    float slope=dir.y+dot(p.xz,dir.xz)/RADIUS;
     float curve=dot(dir.xz,dir.xz)/RADIUS;
-    return 2.*rise/(slope+sqrt(max(.0001,slope*slope+2.*curve*rise)));
+    float disc=slope*slope+2.*curve*rise;
+    if (disc<=0. || slope<0.) return (sqrt(max(0.,disc))-slope)/max(1e-12,curve);
+    // Rationalize the positive-slope root. An intersection may lie behind
+    // the reference plane when the local cloud base curves downwards.
+    return 2.*rise/(slope+sqrt(disc));
 }
 vec2 shadowCenter() {
     return f.cascades.xy;
@@ -139,15 +145,59 @@ float clearTwilight() {
     return 1.-smoothstep(.48,.88,HAZE);
 }
 
-// Two-point Gauss integration through the molecular and boundary layers.
-// At both quadrature nodes u*(1-u) = 1/6, so one curvature correction suffices.
-// Use world altitudes: flying above the haze and looking down also works.
-float airTransmission(float t,float height,float vertical) {
+// Shared by solar paths, multiple scattering and camera-to-surface/cloud
+// paths. Columns are in km. Ozone absorbs but does not scatter.
+const vec3 OZONE=vec3(.000650,.001881,.000085);
+vec3 molecules() { return vec3(.005802,.013558,.033100)*f.airModel.z; }
+float aerosol() { return .012*HAZE*HAZE+.0015; }
+vec2 inverseScaleHeights() { return vec2(.125,f.acShape.w); }
+const float MIE_ALBEDO=.91;
+vec3 airProfile(float h) {
+    return vec3(exp(-h*inverseScaleHeights()),max(0.,1.-abs(h-25.)/15.));
+}
+vec3 airOpticalDepth(vec3 column) {
+    return molecules()*column.x+aerosol()*column.y+OZONE*column.z;
+}
+
+// Mean exponential density along a linear height segment. Integrate the
+// whole segment so a steep ray cannot step over a thin boundary layer.
+vec2 meanDensity(float a,float b,float bend) {
+    vec2 k=inverseScaleHeights();
+    vec2 delta=k*abs(b-a);
+    vec2 integral=(1.-exp(-delta))/max(delta,vec2(1e-5));
+    // The height falls below the chord by bend*u*(1-u). Approximate
+    // its density-weighted mean, tending to bend/6 for a flat path and
+    // bend/delta when only the lower endpoint contributes.
+    vec2 sag=bend/(2.+sqrt(16.+delta*delta));
+    vec2 low=exp(min(vec2(8.),k*(sag-min(a,b))));
+    return min(vec2(1.),low*mix(integral,1.-.5*delta,lessThan(delta,vec2(.001))));
+}
+// Integral of the triangular ozone profile from sea level to h.
+float ozoneColumn(float h) {
+    return (sqr(clamp(h-10.,0.,15.))-sqr(clamp(40.-h,0.,15.)))/30.+7.5;
+}
+float meanOzone(float a,float b) {
+    if (abs(b-a)<.01) return airProfile(.5*(a+b)).z;
+    return (ozoneColumn(b)-ozoneColumn(a))/(b-a);
+}
+vec3 airTransmission(float t,float height,float vertical) {
     float h0=altitude(CAM);
-    vec2 h=mix(vec2(h0),vec2(height),vec2(.211324865,.788675135));
-    h=max(vec2(0.),h-t*t*(1.-vertical*vertical)/(12.*RADIUS));
-    vec2 density=.5*(exp(-h.x*vec2(.125,f.acShape.w))+exp(-h.y*vec2(.125,f.acShape.w)));
-    return exp(-t*dot(density,vec2(.0095,(.048+.028*STORM)*HAZE)));
+    float bend=t*t*(1.-vertical*vertical)/(2.*RADIUS);
+    if (f.airModel.x<.5) {
+        // Keep the original two-point neutral fog for the classic gradient.
+        vec2 h=mix(vec2(h0),vec2(height),vec2(.211324865,.788675135));
+        h=max(vec2(0.),h-bend/6.);
+        vec2 column=.5*t*(airProfile(h.x).xy+airProfile(h.y).xy);
+        return vec3(exp(-dot(column,vec2(.0095,(.048+.028*STORM)*HAZE))));
+    }
+    // The parabolic curvature coefficient scales with segment length squared.
+    float mid=.5*(h0+height)-.25*bend;
+    vec3 h=max(vec3(0.),vec3(h0,mid,height));
+    vec3 column=vec3(meanDensity(h.x,h.y,.25*bend)+meanDensity(h.y,h.z,.25*bend),0.);
+    h-=bend/24.;
+    if (max(h.x,h.z)>10.) column.z=meanOzone(h.x,h.y)+meanOzone(h.y,h.z);
+    column*=.5*t;
+    return exp(-airOpticalDepth(column));
 }
 
 // Two quadrature results written by the shadow pass, outside the cascades.
@@ -240,15 +290,16 @@ vec2 beamUV(float h,float mu,float edge,ivec2 size) {
     return tableUV(sqrt(vec2(sat((mu-edge)/(1.-edge)),sat(h/AIR_TOP))),size);
 }
 #ifdef AIR_INTEGRATION
-// Extinction in km^-1. Ozone peaks in the stratosphere, well above haze.
-const vec3 OZONE=vec3(.000650,.001881,.000085);
-vec3 molecules() { return vec3(.005802,.013558,.033100)*f.airModel.z; }
-float aerosol() { return .012*HAZE*HAZE+.0015; }
-vec3 airProfile(float h) {
-    return vec3(exp(-.125*h),exp(-h*f.acShape.w),max(0.,1.-abs(h-25.)/15.));
+vec3 sunlightAt(sampler2D beam,float h,float mu) {
+    float edge=horizonCos(h);
+    if (mu<edge) return vec3(0.);
+    return textureLod(beam,beamUV(h,mu,edge,textureSize(beam,0)),0.).rgb;
 }
-vec3 airOpticalDepth(vec3 column) {
-    return molecules()*column.x+aerosol()*column.y+OZONE*column.z;
+// Densest sampling near the terminator and at low altitude. Inverse of
+// the signed square used in multi_scatter.glsl, sun cosine in [-.25,1].
+vec2 multipleUV(float h,float mu,ivec2 size) {
+    float u=(.5+sign(mu)*sqrt(abs(mu)))/1.5;
+    return tableUV(vec2(u,sqrt(h/AIR_TOP)),size);
 }
 float airDistance(float h,float mu) {
     float b=(RADIUS+h)*mu;
@@ -531,60 +582,83 @@ float hg(float mu, float g) {
     float q = 1.+g*g-2.*g*mu;
     return (1.-g*g)/(q*sqrt(q));
 }
-// Forward light march with an isotropic diffusion estimate. Distances are km,
-// extinction is km^-1. Light sampling runs from receiver to sun (or moon).
-// The two moments encode survival and survival with directional memory.
-// As we move upstream, each new segment attenuates ALL previous deposits.
-// Their difference therefore uses depth measured from the lit boundary,
-// while the Green kernel uses the opposing depth back to the receiver.
+// Direct shadows see the whole ray. Diffusion only connects droplets in
+// the same cloud. Return the resolved field for both the march and 3D cache.
 struct LightPath {
     float tau;
-    vec2 deposits;
-    float previous;
-    float connected;
+    float phi;
 };
 
-void scatterStep(inout LightPath path,float rho,float sigmaT,float ds,float r,
-                 float aboveBase,float columnDepth,float lightY) {
+const float CLOUD_ALBEDO=.999;
+const float CLOUD_ABSORPTION=1.-CLOUD_ALBEDO;
+
+struct Diffusion {
+    float gap;        // effective clear air to the receiver, km
+    float previous;   // density of the preceding sample
+    float transport;  // diffusion transmittance back to the receiver
+    float directional;
+    float diffuse;
+};
+
+void scatterStep(inout float tau,inout Diffusion s,float rho,float sigmaT,float ds,
+                 float r,float aboveBase,float invHeight,float lightY) {
     float sigma=rho*sigmaT;
     float od=sigma*ds;
-    float slope=path.previous-rho;
-    path.previous=rho;
-    // A separate cloud across clear air can still cast a shadow, but its
-    // internal diffusion field does not continue through the empty gap.
-    path.connected*=exp(-ds*5.*(1.-smoothstep(0.,.14,rho)));
-    if (od<=0.) return;
-    if (f.solarTint.w>0.) {
-        const float albedo=.999;
-        const float memoryLoss=1.-.80;
-        const vec2 rates=vec2(1.-albedo,1.-albedo+memoryLoss);
-        const float diffusionRate=sqrt(3.*(1.-albedo));
-        vec2 halfStep=exp(-.5*od*rates);
-        // A decrease in density along the light ray estimates the lit
-        // component of the outward normal. Broaden the lobe in thick cores.
-        float facing=slope*inversesqrt(slope*slope+sqr(.12+ds*.45));
-        float wrap=sat((facing+.61+.26*lightY)/1.61);
-        float side=mix(.06,1.,wrap*wrap);
-        // Escape near the lower boundary of an optically thick column.
-        // Apply at the SOURCE, leaving light from higher lobes free to reach
-        // the base. A rising ray from beneath the layer can illuminate it.
-        float soft=.045+.38*(1.-exp(-.11*columnDepth));
-        float bottom=1.-exp(-max(0.,aboveBase+.014)/soft);
-        bottom=mix(bottom,1.,smoothstep(.0,.055,-lightY));
-        // Finite source radius regularizes 1/r at the first sample. The
-        // reference extinction sets the scale of this 1D quadrature.
-        float kernel=exp(-diffusionRate*(path.tau+.5*od))/(1.+r*4.);
-        float q=albedo*od*(sigma/12.)*side*bottom*kernel*path.connected;
-        path.deposits=halfStep*(path.deposits*halfStep+q);
-    }
-    path.tau+=od;
+    tau+=od;
+    if (f.solarTint.w<=0.) return;
+
+    // A distant bank still blocks the beam but cannot turn the local
+    // deposits isotropic. Half a km of clear air disconnects them fully.
+    float slope=s.previous-rho;
+    s.previous=rho;
+    float air=ds*(1.-smoothstep(0.,.10,rho));
+    float link=max(0.,1.-2.*(s.gap+.5*air));
+    s.gap+=air;
+    if (od<=0. || link<=0.) return;
+    float depth=od*link*link;
+
+    // Factor out absorption over the whole path. In optical coordinates
+    // the remaining return kernel is exp(-k*u). Use a memory loss rate of
+    // 4*k (effective g ~ 0.785) so one exponential suffices for both.
+    const float k=sqrt(3.*CLOUD_ABSORPTION)-CLOUD_ABSORPTION;
+    float h=exp(-k*depth);
+    float h2=h*h;
+    float memory=h2*h2;
+
+    // Use the segment centre for geometric falloff, independent of jitter.
+    float facing=slope*inversesqrt(slope*slope+sqr(.12+ds*.45));
+    float wrap=sat((facing+.61+.26*lightY)/1.61);
+    float side=.10+.84*wrap*wrap;
+    float bottom=1.-exp(-max(0.,aboveBase+.014)*invHeight);
+    bottom=mix(bottom,1.,smoothstep(.0,.055,-lightY));
+    float source=(CLOUD_ALBEDO/(12.*k))*sigma*side*bottom*s.transport/(1.+4.*r);
+
+    // Integrating exp(-k*u) over the step gives (1-h)/k. Multiplying by
+    // exp(-4*k*(depth-u)) leaves the fraction (h+h^2+h^3)/3 directional.
+    // Accumulate the complementary part directly to keep thin edges stable.
+    float total=source*(1.-h);
+    float scatter=total*((1.-h)*(3.+2.*h+h2)/3.);
+    s.diffuse+=s.directional*(1.-memory)+scatter;
+    s.directional=s.directional*memory+(total-scatter);
+    s.transport*=h;
+}
+
+LightPath finishLight(float tau,Diffusion s) {
+    return LightPath(tau,s.diffuse*exp(-CLOUD_ABSORPTION*tau));
+}
+
+float inverseEscapeHeight(float column) {
+    // Cloud-base escape varies with column thickness, once per light ray.
+    return 1./(.045+.38*(1.-exp(-.11*column)));
 }
 
 LightPath lightDepth(vec3 p,float density,float jitter,vec3 lightDir,float coarse,float column) {
-    LightPath path=LightPath(0.,vec2(0.),density,1.);
+    float tau=0.;
+    Diffusion s=Diffusion(0.,density,1.,0.,0.);
+    float invHeight=inverseEscapeHeight(column);
     float stepLen=.045*SCALE;
     float start=.013;
-    scatterStep(path,density,f.cloud.z,start,start*.5,altitude(p)-BASE,column,lightDir.y);
+    scatterStep(tau,s,density,f.cloud.z,start,start*.5,altitude(p)-BASE,invHeight,lightDir.y);
     float growth=f.quality.y>6. ? 1.77 : (f.quality.y>5. ? 1.96 : 2.55);
     for (int i=0;i<int(f.quality.y);i++) {
         float t=start+(.37+.26*jitter)*stepLen;
@@ -596,17 +670,19 @@ LightPath lightDepth(vec3 p,float density,float jitter,vec3 lightDir,float coars
             float h=above/HEIGHT;
             sampleRho=sat((field(test,h,coarse)-erosion(test,h,14.,coarse))*5.4);
         } else sampleRho=broadDensity(test);
-        scatterStep(path,sampleRho,f.cloud.z,stepLen,t,above,column,lightDir.y);
+        scatterStep(tau,s,sampleRho,f.cloud.z,stepLen,start+.5*stepLen,above,invHeight,lightDir.y);
         start+=stepLen;
         stepLen*=growth;
     }
-    return path;
+    return finishLight(tau,s);
 }
 
 LightPath selfDepth(vec3 p,float rho,vec4 layer,vec3 lightDir,float jitter,bool ac,float detail,float column) {
     float exitY=lightDir.y>=0. ? layer.x+layer.y : layer.x;
     float limit=min(abs(exitY-altitude(p))/max(abs(lightDir.y),.07),3.8);
-    LightPath path=LightPath(0.,vec2(0.),rho,1.);
+    float tau=0.;
+    Diffusion s=Diffusion(0.,rho,1.,0.,0.);
+    float invHeight=inverseEscapeHeight(column);
     bool towers=ac && f.acShape.x>3.5;
     int count=towers ? int(f.quality.y) : (ac ? (f.quality.y>=5. ? 4 : 3) : 2);
     float t=min(.009,limit);
@@ -615,7 +691,7 @@ LightPath selfDepth(vec3 p,float rho,vec4 layer,vec3 lightDir,float jitter,bool 
     float stepLen=(limit-t)/float(count);
     float reach=min(limit,max(.65,3.45*f.midMotion.x));
     float distScale=(reach-t)/float(count*count*count);
-    scatterStep(path,rho,layer.w,t,.5*t,altitude(p)-layer.x,column,lightDir.y);
+    scatterStep(tau,s,rho,layer.w,t,.5*t,altitude(p)-layer.x,invHeight,lightDir.y);
     for (int i=0;i<count;i++) {
         float k=float(i);
         float ds=towers ? distScale*(3.*k*(k+1.)+1.) : stepLen;
@@ -625,10 +701,10 @@ LightPath selfDepth(vec3 p,float rho,vec4 layer,vec3 lightDir,float jitter,bool 
         float above=altitude(a)-layer.x;
         float h=above/layer.y;
         float sampleRho=ac ? acDensity(a,h,towers && i<2 ? detail : 0.) : asDensity(a,h,0.);
-        scatterStep(path,sampleRho,layer.w,ds,r,above,column,lightDir.y);
+        scatterStep(tau,s,sampleRho,layer.w,ds,t+.5*ds,above,invHeight,lightDir.y);
         t+=ds;
     }
-    return path;
+    return finishLight(tau,s);
 }
 
 
@@ -642,22 +718,30 @@ float lowestBase() {
     return base;
 }
 
-// 512² near field and 256² far field share a 768 x 512 atlas. Blend
-// optical depths in their overlap, before evaluating direct transmission.
-vec4 lightColumns(sampler2D atlas,vec3 p) {
+// Index each parallel light ray by its crossing of a horizontal plane.
+// This projection is affine along a view ray, even at grazing angles. Only
+// the atlas builder needs to intersect the actual curved cloud boundaries.
+float lightPlaneY() {
+    // Anchor the atlas to the lowest active deck. A disabled low deck must
+    // not leave its old base controlling high-cloud projections at sunset.
+    return lowestBase()-dot(columnCenter(),columnCenter())*(.5/RADIUS);
+}
+vec2 projectColumn(vec3 p) {
     vec3 source=directSource();
-    float rise=BASE-altitude(p);
-    float offset=f.acShape.x>3.5 && f.ac.z>.001 ?
-        layerDistance(p,source,rise) : rise/max(.075,source.y);
-    vec2 proj=p.xz+source.xz*offset;
+    return p.xz+source.xz*((lightPlaneY()-p.y)/max(.015,source.y));
+}
+
+// Filter visibility, not extinction, across texels and cascades. R holds
+// joint transmission. GBA hold each deck's transmission separately.
+vec4 readColumns(sampler2D atlas,vec2 proj) {
     vec2 q=(proj-shadowCenter())/SHADOW_SPAN;
     float edge=max(abs(q.x),abs(q.y));
-    vec4 columns=vec4(1.,0.,0.,0.);
+    vec4 columns=vec4(1.);
     if (edge<.495) columns=textureLod(atlas,(q+.5)*vec2(2./3.,1.),0.);
     if (edge>.39) {
         vec2 v=(proj-outerCenter())/OUTER_SPAN;
         float farEdge=max(abs(v.x),abs(v.y));
-        vec4 broad=vec4(1.,0.,0.,0.);
+        vec4 broad=vec4(1.);
         if (farEdge<.495) {
             vec2 uv=vec2(2./3.,0.)+(v+.5)*vec2(1./3.,.5);
             broad=mix(textureLod(atlas,uv,0.),broad,smoothstep(.44,.495,farEdge));
@@ -665,4 +749,29 @@ vec4 lightColumns(sampler2D atlas,vec3 p) {
         columns=mix(columns,broad,smoothstep(.39,.495,edge));
     }
     return columns;
+}
+vec3 depthAbove(vec4 columns,float y) {
+    vec3 bottom=vec3(BASE,f.ac.x,f.stratus.x);
+    vec3 extent=vec3(HEIGHT,f.ac.y,f.stratus.y);
+    vec3 above=1.-smoothstep(bottom,bottom+extent,vec3(y));
+    return -log(clamp(columns.gba,vec3(1.12535e-7),vec3(1.)))*above;
+}
+
+// Below the decks R already contains filtered transmission. Within a
+// deck remove extinction below the receiver. Preserve correlated gaps
+// where multiplying independent filtered transmissions would lose light.
+float cloudTransmission(vec4 columns,float y) {
+    if (y<=lowestBase()) return columns.r;
+    return max(columns.r,exp(-dot(depthAbove(columns,y),vec3(1.))));
+}
+
+// Clip to the band from sea level to the cloud-base fade. Keep the entry
+// distance when looking down from above, so foreground clouds block shafts.
+const vec4 SHAFT_ENDS=vec4(1.,5.,14.,32.)/32.;
+vec2 shaftInterval(vec3 d) {
+    float h=altitude(CAM);
+    float slope=d.y+dot(CAM.xz,d.xz)/RADIUS;
+    float rise=lowestBase()+.32-h;
+    vec2 bounds=slope<0. ? vec2(-rise,h) : vec2(-h,rise);
+    return clamp(bounds/max(.000001,abs(slope)),0.,16.);
 }

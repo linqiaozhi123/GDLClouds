@@ -14,14 +14,18 @@ const TOWER_SIZE := Vector3i(768, 768, 16)
 const LIGHT_SIZE := Vector3i(192, 192, 24)
 const LIGHT_SPAN := 38.4 # km
 const BEAM_SIZE := Vector2i(160, 64)
+const MULTIPLE_SIZE := Vector2i(32, 32)
 const SKY_SIZE := Vector2i(192, 128)
 const FRAME_VECTORS := 50 # std140 Frame in common.glslinc
 const RESOLVE := 133
 const AIR_MODEL := RESOLVE + 4
 const FRAME_SETTINGS := AIR_MODEL + 4
 const WEATHER_END := FRAME_SETTINGS + 12
+const SHAFT_GAIN := WEATHER_END - 2 # strikeAxis.z in the packed frame
+const AIR_SCATTER := WEATHER_END - 1 # strikeAxis.w in the packed frame
 const STAGES := ["march", "temporal", "compose", "shadow", "towers", "light_volume",
-	"transmittance", "sky_view"]
+	"transmittance", "sky_view", "multi_scatter", "cloud_average", "cloud_shafts"]
+const MEAN_SIZE := Vector2i(128, 128)
 var _lock := Mutex.new()
 var _images: Array[Texture2D] = []
 var _image_rids: Array[RID] = []
@@ -47,6 +51,9 @@ var _request_volume := false
 var _light_direction := Vector3.ZERO
 var _tower_key := Vector2(-1., -1.)
 var _shadow: RID
+var _local_mean: RID
+var _mean_valid := false
+var _shaft_key := PackedFloat32Array()
 var _shadow_key := PackedFloat32Array()
 var _probe_key := PackedFloat32Array()
 var _baked_wind := Vector2.ZERO
@@ -55,11 +62,12 @@ var _baked_as := Vector2.ZERO
 var _cascade_center := Vector4.ZERO
 var _column_center := Vector2.ZERO
 var _beam: RID
+var _multiple: RID
 var _sky: RID
 var _flash: RID
 var _flash_size := Vector2i.ZERO
 var _beam_key := Vector3.ZERO
-var _sky_key := Vector3(-1., -2., -1.)
+var _sky_key := Vector4(-1., -2., -1., -1.)
 var _ubo: RID
 var _frame := 0
 var _history_age := 0
@@ -74,6 +82,7 @@ var _last_layers := PackedFloat32Array()
 var _last_sun := Vector3.ZERO
 var _last_lunar := Vector4.ZERO
 var _failed := false
+var _profile_passes := false
 
 
 func _init() -> void:
@@ -180,10 +189,20 @@ func _setup() -> void:
 	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
 	_shadow = _rd.texture_create(fmt, RDTextureView.new())
 	_resources.append(_shadow)
+	fmt.width = MEAN_SIZE.x
+	fmt.height = MEAN_SIZE.y
+	fmt.format = RenderingDevice.DATA_FORMAT_R16G16_SFLOAT
+	_local_mean = _rd.texture_create(fmt, RDTextureView.new())
+	_resources.append(_local_mean)
+	fmt.format = HALF4
 	fmt.width = BEAM_SIZE.x
 	fmt.height = BEAM_SIZE.y
 	_beam = _rd.texture_create(fmt, RDTextureView.new())
 	_resources.append(_beam)
+	fmt.width = MULTIPLE_SIZE.x
+	fmt.height = MULTIPLE_SIZE.y
+	_multiple = _rd.texture_create(fmt, RDTextureView.new())
+	_resources.append(_multiple)
 	fmt.width = SKY_SIZE.x
 	fmt.height = SKY_SIZE.y
 	_sky = _rd.texture_create(fmt, RDTextureView.new())
@@ -197,6 +216,7 @@ func _resize(size: Vector2i) -> void:
 		_rd.free_rid(rid)
 	_targets.clear()
 	_size = size
+	_shaft_key.clear()
 	_frame = 0
 	var fmt := RDTextureFormat.new()
 	fmt.width = size.x
@@ -205,6 +225,11 @@ func _resize(size: Vector2i) -> void:
 	fmt.format = HALF4
 	for i in 4:
 		_targets.append(_rd.texture_create(fmt, RDTextureView.new()))
+	# Four depth intervals per shaft ray. At Balanced this is 1/4 on each
+	# axis of the final viewport. History and ray buffers stay independent.
+	fmt.width = (size.x + 1) >> 1
+	fmt.height = (size.y + 1) >> 1
+	_targets.append(_rd.texture_create(fmt, RDTextureView.new()))
 
 
 func _prepare_flash(size: Vector2i) -> void:
@@ -233,6 +258,16 @@ func _binding(index: int, rid: RID, sampler := RID()) -> RDUniform:
 		u.uniform_type = RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER if index == 0 else RenderingDevice.UNIFORM_TYPE_IMAGE
 	u.add_id(rid)
 	return u
+
+
+# Godot 4.8 requires a closed list at timestamp boundaries. Keep the
+# normal path on a single list, splitting only in the benchmark.
+func _mark_pass(list: int, index: int) -> int:
+	if not _profile_passes:
+		return list
+	_rd.compute_list_end()
+	_rd.capture_timestamp("Cloud/" + STAGES[index])
+	return _rd.compute_list_begin()
 
 
 func _dispatch(list: int, index: int, size: Vector2i, extra: Array[RDUniform], z := 1) -> void:
@@ -336,8 +371,12 @@ func _update_atmosphere(list: int, state: PackedFloat32Array, origin: Vector3) -
 	if rebuild:
 		_dispatch(list, 6, BEAM_SIZE, [_binding(4, _beam)])
 		_rd.compute_list_add_barrier(list)
+		# One 8x8 group per LUT cell. Isotropic redistribution depends only
+		# on the same optical profile as the beam, even for a moving sun.
+		_dispatch(list, 8, MULTIPLE_SIZE * 8, [_binding(4, _multiple), _binding(5, _beam, _linear)])
+		_rd.compute_list_add_barrier(list)
 		_beam_key = profile
-		_sky_key = Vector3(-1., -2., -1.)
+		_sky_key = Vector4(-1., -2., -1., -1.)
 	# A high observer can still see the solar disc during twilight.
 	if state[1] <= -.092:
 		return
@@ -345,12 +384,14 @@ func _update_atmosphere(list: int, state: PackedFloat32Array, origin: Vector3) -
 	var height := clampf(p.y + (p.x*p.x+p.z*p.z)/(2.*6371.), 0., 79.9)
 	var up := (p + Vector3.UP*6371.).normalized()
 	var sun_y := up.dot(Vector3(state[0],state[1],state[2]))
+	var scatter := state[AIR_SCATTER] if state.size() >= WEATHER_END else 1.
 	# Reuse the view table for pans, wind, exposure edits and sub-metre motion.
 	if (rebuild or absf(_sky_key.x-height) > .0005 or absf(_sky_key.y-sun_y) > .00005
-			or _sky_key.z != state[AIR_MODEL+3]):
-		_dispatch(list, 7, SKY_SIZE, [_binding(4, _sky), _binding(5, _beam, _linear)])
+			or _sky_key.z != state[AIR_MODEL+3] or _sky_key.w != scatter):
+		_dispatch(list, 7, SKY_SIZE, [_binding(4, _sky), _binding(5, _beam, _linear),
+			_binding(6, _multiple, _linear)])
 		_rd.compute_list_add_barrier(list)
-		_sky_key = Vector3(height, sun_y, state[AIR_MODEL+3])
+		_sky_key = Vector4(height, sun_y, state[AIR_MODEL+3], scatter)
 		_probe_key.clear()
 
 
@@ -391,14 +432,22 @@ func _shadow_changed(state: PackedFloat32Array, camera: Vector3, clear_sky: bool
 	var light := Vector3(state[src], state[src+1], state[src+2])
 	var lit := light.y > .015 and (not moon or state[36] > 0.)
 	var p := Vector2(camera.x, camera.z) * .001 - drift
-	var center := ((p + Vector2(light.x, light.z) * (.5*state[12]/maxf(.075, light.y))) * 16.).floor() / 16.
+	# Match lowestBase(), even when the user reorders the decks. Focus between
+	# the deck and its ground projection, keeping the latter within 8 km of
+	# the centre as the sun sets. Vertical camera motion needs no rebake.
+	var projection_base := minf(state[12] if low else INF, state[109] if ac else INF)
+	if high:
+		projection_base = minf(projection_base, state[113])
+	var reach := projection_base / maxf(.015, light.y) if lit else 0.
+	var focus := p + Vector2(light.x, light.z) * maxf(.5*reach, reach-8.)
+	var center := (focus * 16.).floor() / 16.
 	var outer := (center / .75).floor() * .75
 	var column := (p * (254./48.)).floor() * (48./254.)
 	_cascade_center = Vector4(center.x+drift.x, center.y+drift.y, outer.x+drift.x, outer.y+drift.y)
 	_column_center = column + drift
 	# Only the coarse quality tier changes the atlas quadrature.
 	var key := PackedFloat32Array([light.x, light.y, light.z, float(lit), float(state[20] > 0.),
-		state[6], state[7], state[12], center.x, center.y, column.x, column.y,
+		state[6], state[7], projection_base, center.x, center.y, column.x, column.y,
 		float(low), float(ac), float(high)])
 	if low:
 		key.append_array(state.slice(8, 15))
@@ -438,6 +487,18 @@ func _shadow_changed(state: PackedFloat32Array, camera: Vector3, clear_sky: bool
 	_baked_wind = drift
 	_baked_ac = ac_wind
 	_baked_as = as_wind
+	return true
+
+
+func _shafts_changed(state: PackedFloat32Array) -> bool:
+	# _upload has saved the current view in _previous. Depth, history jitter
+	# and the two strength sliders are applied later, during composition.
+	var key := _previous.duplicate()
+	key.append_array(PackedFloat32Array([_cascade_center.x, _cascade_center.y,
+		_cascade_center.z, _cascade_center.w, _column_center.x, _column_center.y, state[124]]))
+	if key == _shaft_key:
+		return false
+	_shaft_key = key
 	return true
 
 
@@ -497,6 +558,8 @@ func _upload(scene: RenderSceneData, state: PackedFloat32Array, quality: int) ->
 	if state.size() >= AIR_MODEL:
 		layers.append(state[RESOLVE+2])
 		layers.append_array(state.slice(AIR_MODEL, FRAME_SETTINGS))
+	if state.size() >= WEATHER_END and state[AIR_MODEL] > 0.:
+		layers.append(state[AIR_SCATTER])
 	layers.append(float(_use_volume))
 	if (_frame == 0 or layers != _last_layers or _last_sun.dot(sun) <= .999
 			or not continuous or movement >= .27 or d.dot(Vector3(old[12], old[13], old[14])) < .8):
@@ -539,6 +602,8 @@ func _upload(scene: RenderSceneData, state: PackedFloat32Array, quality: int) ->
 		packed.append_array(state.slice(FRAME_SETTINGS, WEATHER_END))
 	else:
 		packed.resize(FRAME_VECTORS * 4)
+		packed[packed.size()-1] = 1. # Default multiple scattering for short frames.
+		packed[packed.size()-2] = 1. # Legacy frame without a separate shaft gain.
 	assert(packed.size() == FRAME_VECTORS * 4)
 	var data := packed.to_byte_array()
 	_rd.buffer_update(_ubo, 0, data.size(), data)
@@ -576,12 +641,21 @@ func _render_callback(_type: int, data: RenderData) -> void:
 	var origin := scene.get_cam_transform().origin
 	var update_light := _prepare_light(snapshot, origin, cache_light)
 	var update_shadow := _shadow_changed(snapshot, origin, clear_sky)
+	var shafts := not clear_sky and snapshot[1] > .015 and snapshot[17] > 0. and snapshot[18] < 1. and (
+		snapshot.size() < WEATHER_END or snapshot[SHAFT_GAIN] > 0.)
+	# The local mean is in atlas coordinates. It survives camera changes,
+	# target reallocations and switching off the rays between frames.
+	if update_shadow or clear_sky:
+		_mean_valid = false
+	if update_shadow or not shafts:
+		_shaft_key.clear()
 	_upload(scene, snapshot, quality)
 	var depth := buffers.get_depth_layer(0)
 	var prev := _targets[2 + (_sample_index + 1) % 2]
 	var out := _targets[2 + _sample_index % 2]
 	var composite: Array[RDUniform] = [_binding(4, out, _linear), _binding(5, _targets[1], _linear),
-		_binding(6, depth, _point), _binding(7, buffers.get_color_layer(0)), _binding(8, _shadow, _linear)]
+		_binding(6, depth, _point), _binding(7, buffers.get_color_layer(0)), _binding(8, _shadow, _linear),
+		_binding(17, _targets[4], _linear)]
 	for i in 4:
 		var map := RID()
 		if i < images.size() and image_rids[i].is_valid():
@@ -604,17 +678,27 @@ func _render_callback(_type: int, data: RenderData) -> void:
 			_binding(7, _shadow, _linear)], LIGHT_SIZE.z)
 		_rd.compute_list_add_barrier(list)
 	if not clear_sky:
+		if shafts and _shafts_changed(snapshot):
+			if not _mean_valid:
+				_dispatch(list, 9, MEAN_SIZE, [_binding(4, _shadow, _linear), _binding(5, _local_mean)])
+				_rd.compute_list_add_barrier(list)
+				_mean_valid = true
+			_dispatch(list, 10, Vector2i((_size.x+1)>>1, (_size.y+1)>>1),
+				[_binding(4, _shadow, _linear), _binding(5, _local_mean, _linear), _binding(6, _targets[4])])
 		var march_size := _size
 		if _phase != 0:
 			march_size = Vector2i((_size.x+1)>>1, _size.y)
 			if _interleave_period == 8:
 				march_size = Vector2i((_size.x+3)>>2, (_size.y+1)>>1)
+		list = _mark_pass(list, 0)
 		_dispatch(list, 0, march_size, [_binding(4, _targets[0]), _binding(5, _targets[1]),
 			_binding(6, depth, _point), _binding(7, _shadow, _linear)])
 		_rd.compute_list_add_barrier(list)
+		list = _mark_pass(list, 1)
 		_dispatch(list, 1, _size, [_binding(4, _targets[0], _linear), _binding(5, _targets[1], _linear),
 			_binding(6, prev, _linear), _binding(7, out)])
 		_rd.compute_list_add_barrier(list)
+	list = _mark_pass(list, 2)
 	_dispatch(list, 2, full, composite)
 	_rd.compute_list_end()
 	_frame += 1
