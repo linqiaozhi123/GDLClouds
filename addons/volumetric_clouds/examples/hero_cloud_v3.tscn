@@ -1,0 +1,99 @@
+[gd_scene load_steps=7 format=3]
+
+[ext_resource type="Script" path="res://addons/volumetric_clouds/clouds.gd" id="1_clouds"]
+[ext_resource type="Script" path="res://addons/volumetric_clouds/examples/hero_cloud.gd" id="2_hero"]
+
+[sub_resource type="Environment" id="Atmosphere"]
+background_mode = 1
+background_color = Color(0.21, 0.44, 0.68, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.65, 0.8, 0.95, 1)
+ambient_light_energy = 0.65
+reflected_light_source = 2
+tonemap_mode = 3
+tonemap_white = 4.5
+glow_enabled = true
+glow_intensity = 0.11
+glow_bloom = 0.08
+glow_blend_mode = 0
+glow_hdr_threshold = 1.05
+adjustment_enabled = true
+adjustment_contrast = 1.04
+adjustment_saturation = 0.97
+
+[sub_resource type="SystemFont" id="Caption"]
+font_names = PackedStringArray("Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC")
+
+[sub_resource type="StyleBoxFlat" id="Backdrop"]
+content_margin_left = 16.0
+content_margin_top = 9.0
+content_margin_right = 16.0
+content_margin_bottom = 9.0
+bg_color = Color(0.027, 0.085, 0.152, 0.72)
+corner_radius_top_left = 10
+corner_radius_top_right = 10
+corner_radius_bottom_right = 10
+corner_radius_bottom_left = 10
+
+[node name="HeroCloudV3" type="Node3D"]
+script = ExtResource("2_hero")
+
+[node name="Camera3D" type="Camera3D" parent="."]
+current = true
+fov = 42.0
+near = 1.0
+far = 50000.0
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Atmosphere")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+light_color = Color(1, 0.725, 0.27, 1)
+
+[node name="VolumetricClouds" type="Node" parent="." node_paths=PackedStringArray("camera", "sunlight")]
+script = ExtResource("1_clouds")
+camera = NodePath("../Camera3D")
+quality = 3
+coverage = 0.0
+cirrus = 0.0
+distant_clouds = 0.0
+altocumulus = 1.0
+baked_cloud = true
+baked_cloud_version = 2
+baked_cloud_surroundings = false
+altostratus = 0.0
+ac_base = 700.0
+ac_thickness = 1900.0
+ac_extinction = 26.0
+ac_scale = 1.0
+ac_wind = 0.0
+sun_elevation = 8.5
+sun_azimuth = -82.0
+sunlight = NodePath("../Sun")
+haze = 1.085
+sky_energy = 1.04
+shadow_strength = 0.72
+brightness = 2.36
+cloud_highlights = 1
+cloud_diffusion = 1.28
+cloud_sharpness = 0.4
+paused = true
+cache_light_paths = false
+
+[node name="Help" type="CanvasLayer" parent="."]
+
+[node name="Hint" type="Label" parent="Help"]
+anchors_preset = 7
+anchor_left = 0.5
+anchor_top = 1.0
+anchor_right = 0.5
+anchor_bottom = 1.0
+offset_top = -56.0
+offset_bottom = -20.0
+grow_horizontal = 2
+grow_vertical = 0
+theme_override_fonts/font = SubResource("Caption")
+theme_override_font_sizes/font_size = 15
+theme_override_styles/normal = SubResource("Backdrop")
+horizontal_alignment = 1
+text = "积云 v3  ·  单朵主云  ·  低分辨率建模通道 + 运行时噪声上采样  ·  右键拖动环绕 / 滚轮缩放"

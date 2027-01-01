@@ -42,7 +42,7 @@ void main() {
         // Interleaved march noise has a large variance but very little slope.
         float spread=luminance(sigma.rgb)+.5*sigma.w;
         float edge=smoothstep(.48,1.12,length(gradient)/(6.*spread+.026));
-        float blend=mix(.89,.14,edge);
+        float blend=f.acShape.x>=6. ? mix(.36,.06,edge) : mix(.89,.14,edge);
         c=mix(c,filtered,blend);
         // Opacity alone cannot detect a moving shadow inside an opaque bank.
         // Admit stochastic variation, reject light changes outside local noise.

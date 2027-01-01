@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://3n2ciiqtxq0k"
+path="res://.godot/imported/hero_scatter.glsl-b56ad211a8c9549f0a22099ba4f607ed.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/hero_scatter.glsl"
+dest_files=["res://.godot/imported/hero_scatter.glsl-b56ad211a8c9549f0a22099ba4f607ed.res"]
+
+[params]
+

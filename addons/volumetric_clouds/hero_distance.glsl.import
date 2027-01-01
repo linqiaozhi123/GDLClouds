@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://c3qie3l42ysqt"
+path="res://.godot/imported/hero_distance.glsl-68e755558c0b3c3431737b76358b67e2.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/hero_distance.glsl"
+dest_files=["res://.godot/imported/hero_distance.glsl-68e755558c0b3c3431737b76358b67e2.res"]
+
+[params]
+

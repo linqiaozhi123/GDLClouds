@@ -1,0 +1,8 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="PackedScene" path="res://addons/volumetric_clouds/examples/hero_cloud_v4.tscn" id="1_v4"]
+
+[node name="HeroCloudV4Fast" instance=ExtResource("1_v4")]
+
+[node name="VolumetricClouds" parent="." index="3"]
+v4_optimizations = 15

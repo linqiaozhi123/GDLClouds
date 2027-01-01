@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://ergcglyablct"
+path="res://.godot/imported/hero_blocks.glsl-f11c82c55dca1fca697b8dbdbda16b3c.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/hero_blocks.glsl"
+dest_files=["res://.godot/imported/hero_blocks.glsl-f11c82c55dca1fca697b8dbdbda16b3c.res"]
+
+[params]
+

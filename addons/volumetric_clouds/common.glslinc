@@ -34,7 +34,7 @@ layout(set=0, binding=0, std140) uniform Frame {
     vec4 midWind;     // integrated horizontal displacement of Ac.xy, As.zw
     vec4 solarTint;   // linear solar RGB, relative cloud diffusion strength
     vec4 windStep;    // xy low wind delta, z use light volume, w its span in km
-    vec4 resolve;     // exposure, sharpness, tower detail, phase (0 full, +1..2 parity, -1..8 tile)
+    vec4 resolve;     // exposure, sharpness, tower detail or v4 time, phase (0 full, +1..2 parity, -1..8 tile)
     vec4 airModel;    // spherical daylight, sky energy, Rayleigh density, Mie asymmetry
     vec4 cascades;    // near and far shadow centres, in world km
     vec4 columns;     // vertical column centre, horizon cosine and elevation
@@ -416,10 +416,61 @@ float erosion(vec3 p,float h,float dist,float coarse) {
     float d = (0.48-billow) + (n.a-.50)*.22 + small;
     return mix(max(-.042,d*f.cloud.w*.419 + .049),.043,coarse);
 }
+// Optional banks for the v2 example, in local km.
+// The turret-detail channel is negative only when the example opts in.
+bool localBanks() { return f.acShape.x==6. && f.resolve.z<0.; }
+vec2 bankCenter(bool veil) {
+    return veil ? vec2(3.24,2.63)+f.midWind.zw : vec2(1.25,.06)+WIND;
+}
+vec2 bankRadius(bool veil) {
+    return veil ? vec2(8.7,6.9) : vec2(10.,3.97);
+}
+float bankDensity(vec3 p,float h,bool veil) {
+    vec2 offset=p.xz-bankCenter(veil);
+    vec2 q=offset/bankRadius(veil);
+    float r=dot(q,q);
+    if (r>=1. || h<=0. || h>=1.) return 0.;
+    vec3 u=vec3(offset,h)*(veil ? vec3(.059,.086,.144)/f.midMotion.y : vec3(.072,.099,.168)/SCALE);
+    vec4 a=textureLod(shapeTex,u+vec3(.29,.58,.47),0.)-.5;
+    vec4 b=textureLod(shapeTex,u*3.17+.153*a.gbr+vec3(.41,.13,.88),0.)-.5;
+    vec4 c=textureLod(shapeTex,u*9.86+.19*b.brg,0.)-.5;
+    float noise=dot(a,vec4(.78,.35,.21,.09))+dot(b,vec4(.48,.24,.16,.05))
+               +dot(c,vec4(.23,.12,.09,.05));
+    float water=veil ? f.stratus.z : f.cloud.x;
+    float dome=1.-smoothstep(.56,1.,r);
+    float profile=abs(h-.5-.35*a.r-.17*b.r);
+    float mass=water-.29+1.27*noise-.31*r-1.74*profile*profile;
+    if (veil) {
+        mass+=.14*q.x;
+    } else {
+        // Scud erodes and spreads below the main lifting condensation level.
+        mass+=.11*q.y-.045;
+        mass-=.14*smoothstep(.34,.81,q.y);
+    }
+    return smoothstep(.0,.24,mass)*dome*smoothstep(.0,.11,h)*(1.-smoothstep(.85,1.,h));
+}
 float broadDensity(vec3 p) {
     float h = (altitude(p)-BASE)/HEIGHT;
     if (h <= 0. || h >= 1.) return 0.;
+    if (localBanks()) return bankDensity(p,h,false);
     return sat((field(p,h,.64)-.043)*5.3);
+}
+
+bool fineHeroDistance() {
+    return f.acShape.x==8. && (int(f.windStep.z)&8)!=0;
+}
+float cumulusCore(vec4 m) {
+    return .55*m.r+.45*m.a;
+}
+// Use the same relative condensation profile for view, cache, shadow atlas
+// and inner distance. A long horizontal chord still accumulates extinction.
+// The local water channel lets a wet column condense below a dry neighbour.
+float cumulusBase(float height,float water) {
+    float rise=smoothstep(.035,.30,height+.075*(water-.24));
+    // Preserve the already dilute, sheared wisps below the condensation
+    // level. This floor multiplies existing water and never fills empty air.
+    float wisp=.11*smoothstep(.0,.075,height)*(1.-smoothstep(.07,.26,water));
+    return mix(wisp,1.,rise*rise);
 }
 
 // The static envelope is periodic. Sample detail separately in moving
@@ -464,10 +515,156 @@ float turretDensity(vec2 q,float h,float detail) {
 
 // Middle levels use different humidity, morphology and horizontal wavelengths.
 // The height coordinate stays normalized when the artist changes thickness.
+#ifdef HERO_SAMPLING
+layout(set=0,binding=19) uniform sampler3D heroTex;
+layout(set=0,binding=22) uniform sampler3D heroDetail;
+// Middle cloud modes 4 and 8 are mutually exclusive. In animated v4 the
+// envelope slot holds local displacement, using a clamped linear sampler.
+#define heroFlow towerTex
+#ifdef HERO_DISTANCE
+// The v2 hero and towers never coexist, so binding 10 can serve both modes.
+layout(set=0,binding=10) uniform sampler3D occupancyTex;
+float brickPitch() {
+    vec3 pitch=vec3(6.,f.ac.y,3.)/vec3(textureSize(occupancyTex,0));
+    return min(min(pitch.x,pitch.y),pitch.z);
+}
+float clearDistance(vec3 p,float h) {
+    vec3 uv=vec3(p.x/6.+.5,h,p.z/3.+.5);
+    vec3 brick=uv*vec3(textureSize(occupancyTex,0));
+    ivec3 idx=clamp(ivec3(brick),ivec3(0),textureSize(occupancyTex,0)-1);
+    // A fine seed marks one model centre. The query can be half a cell
+    // away from its centre and trilinear support reaches one more cell.
+    // Keep the extra 0.05 cell and the curvature margin on both ray types.
+    float d=round(texelFetch(occupancyTex,idx,0).r*8.);
+    float support=fineHeroDistance() ? 1.55 : 1.125;
+    return max(0.,d-support)*.998*brickPitch();
+}
+#endif
+// Clip the altitude interval to the fixed XZ footprint, also for shadow rays.
+vec2 clipFootprint(vec3 o,vec3 d,vec2 span,vec2 radius) {
+    vec2 inv=mix(vec2(-1.),vec2(1.),greaterThanEqual(d.xz,vec2(0.)))/max(abs(d.xz),vec2(1e-8));
+    vec2 a=(-radius-o.xz)*inv;
+    vec2 b=( radius-o.xz)*inv;
+    vec2 lo=min(a,b),hi=max(a,b);
+    return vec2(max(span.x,max(lo.x,lo.y)),min(span.y,min(hi.x,hi.y)));
+}
+vec2 heroInterval(vec3 o,vec3 d,vec2 span) {
+    return clipFootprint(o,d,span,vec2(3.,1.5));
+}
+vec2 clippedBank(vec3 o,vec3 d,vec2 span,bool veil) {
+    o.xz-=bankCenter(veil);
+    return clipFootprint(o,d,span,bankRadius(veil));
+}
+// The compact model stores a filtered plume. Reconstruct its interface in
+// local 3D coordinates so atlas and camera see the same moving condensate.
+float cumulusWater(vec4 m,float height) {
+    // Broad quadrature filter for sunlight paths. Approximate the mean
+    // of the eroded edge over the model footprint, not its raw profile.
+    return smoothstep(.07,.61,cumulusCore(m))*(.57*m.b+.34*m.a)*cumulusBase(height,m.a);
+}
+// footprint in km. The atlas and the local light rays use the same moving
+// interface as the view, with the sub-cell detail filtered independently.
+float cumulusDensity(vec3 uv,float footprint) {
+    vec4 m=textureLod(heroTex,uv,0.);
+    float core=cumulusCore(m);
+    if (core<=.048) return 0.;
+    float condensation=cumulusBase(uv.y,m.a);
+    vec3 local=uv*vec3(6.,1.90,3.)-vec3(3.,0.,1.5);
+    // Follow the same local overturn as the modeled volume. The displacement
+    // is in metres and bounded, even during long-running convection.
+    if (f.resolve.z>0.) local-=.00078*textureLod(heroFlow,uv,0.).xyz;
+    vec3 q=(local-vec3(.0016,.0034,-.0009)*f.resolve.z)/1.12;
+    vec4 n=textureLod(heroDetail,q,0.)-.5;
+    vec4 fine=textureLod(heroDetail,3.73*q+.063*n.grb,0.)-.5;
+    // Dry filaments curl around the low-density edge. Within a turret,
+    // change from large cells to smaller billows as the profile rises.
+    float height=smoothstep(.055,.26,uv.y);
+    float wet=smoothstep(.22,.68,m.b*condensation);
+    float type=sat(.16+1.24*m.g)*mix(.52,1.,height)*mix(.55,1.,wet);
+    float profile=smoothstep(.045,.65,core);
+    float wisps=mix(n.r,n.g,.12+.61*profile);
+    float billows=mix(n.b,n.a,.10+.51*sqrt(profile));
+    float coarse=mix(wisps,billows,type);
+    vec2 grain=mix(fine.rg,fine.ba,type);
+    float band=1.-smoothstep(.004,.016,footprint);
+    float ripple=mix(1.32,.80,type)*coarse+.30*grain.x+.19*grain.y*band;
+    // Fold the fine bands only where the pixel and ray step can resolve
+    // a few metres. Fade continuously into the regular detail field.
+    float close=1.-smoothstep(.00065,.0032,footprint);
+    float ridges=abs(abs(4.*grain.y)-1.);
+    ripple+=close*.14*(ridges*ridges-.34);
+    float shell=smoothstep(.048,.265,core);
+    float edge=core-.314+mix(.81,1.,height)*ripple;
+    float width=mix(.155,.092,type)+.041*(1.-band);
+    float droplets=smoothstep(-width,width,edge);
+    float water=.57*m.b+.34*m.a;
+    float body=shell*water*droplets*clamp(1.+(.96-.67*profile)*ripple,.32,1.32);
+    return body*condensation;
+}
+// v3 keeps only a coarse static modeling volume (RGBA8: profile, detail
+// type, density scale, mean). The 128^3 four-channel detail cube is sampled
+// at runtime and used as the value erosion that restores the fine droplets.
+// View and shadow paths call this function and therefore see one R8-equivalent
+// density field even though it is never stored at full resolution. The low-
+// frequency lighting grid deliberately samples fewer coarse channels instead.
+float heroModelDensity(vec3 p,float h) {
+    const vec2 HALF=vec2(3.,1.5);
+    vec2 xz=p.xz/HALF*.5+.5;
+    if (h<=0. || h>=1. || any(lessThan(xz,vec2(0.))) || any(greaterThan(xz,vec2(1.))))
+        return 0.;
+    vec4 m=textureLod(heroTex,vec3(xz.x,h,xz.y),0.).rgba;
+    if (m.r<=.004 && m.a<=.004) return 0.;
+    vec3 pm=vec3(p.x*1000.,h*1900.,p.z*1000.);
+    vec3 q=pm/1120.;
+    vec4 n=textureLod(heroDetail,q,0.).rgba;
+    vec4 fine=textureLod(heroDetail,2.23*q+.037*n.rgb,0.).rgba;
+    float profile=m.r;
+    float type=m.g;
+    float scale=m.b;
+    float avg=m.a;
+    float wisps=mix(n.r,n.g,profile);
+    float billows=mix(n.b,n.a,.72*sqrt(sqrt(profile)));
+    float noise=mix(wisps,billows,type);
+    float tiny=mix(fine.g,fine.a,type);
+    float threshold=clamp(.35+1.04*(.5-noise)+.44*(.5-tiny)-.075*type,.09,.72);
+    float cut=sat((profile-threshold)/(1.-threshold));
+    float wet=scale*pow(cut,.54+.19*scale);
+    float airborne=1.-smoothstep(0.,.26,avg);
+    float mass=max(.49*avg+.51*wet*(1.-.70*airborne),0.);
+    float humidity=.41*(tiny-.5)+.46*(noise-.5);
+    mass*=clamp(1.+(1.32-.95*mass)*humidity,.08,1.8);
+    return sat(mass);
+}
+float bakedHero(vec3 p,float h,float detail) {
+    // World-space prototype: six kilometres wide, 1.5 km half-depth, with
+    // vertical normalised by the middle-cloud layer thickness. The texture is
+    // R8 density with a one-voxel soft shell. Fine erosion stays live so the
+    // view march can soften it with distance while shadows use the solid body.
+    const vec2 HALF=vec2(3.,1.5);
+    vec2 q=p.xz/HALF*.5+.5;
+    if (h<=0. || h>=1. || any(lessThan(q,vec2(0.))) || any(greaterThan(q,vec2(1.))))
+        return 0.;
+    if (f.acShape.x==8.) return cumulusDensity(vec3(q.x,h,q.y),.006);
+    if (f.acShape.x==7.) return heroModelDensity(p,h);
+    float d=textureLod(heroTex,vec3(q.x,h,q.y),0.).r;
+    if (f.acShape.x==6.) return d; // identical R8 field for view, atlas and light transport
+    if (d<=.001) return 0.;
+    if (detail>0.) {
+        vec4 e=textureLod(detailTex,vec3(p.x*.62,p.z*.59+h*.73,h*1.48)+vec3(.17,.31,.43),0.);
+        float n=dot(e.rgb-.5,vec3(.58,.28,.14))+.18*(e.a-.5);
+        d=sat(d+detail*.55*(4.*d*(1.-d))*n);
+    }
+    return d;
+}
+#else
+float bakedHero(vec3 p,float h,float detail) { return 0.; }
+#endif
+
 float acDensity(vec3 p,float h,float detail) {
     if (h<=0. || h>=1. || f.ac.z<=.001) return 0.;
     vec2 xz=(p.xz-f.midWind.xy)/f.midMotion.x+f.wind.zw;
     int mode=int(f.acShape.x);
+    if (mode>=5 && mode<=8) return bakedHero(p,h,detail);
     if (mode==4) return turretDensity(xz,h,detail);
     vec4 region=regionalWeather(p.xz-f.midWind.xy);
     float waterVapour=moisture(region)+.42*(f.ac.z-.47);
@@ -542,6 +739,7 @@ float acDensity(vec3 p,float h,float detail) {
 
 float asDensity(vec3 p,float h,float detail) {
     if (h<=0. || h>=1. || f.stratus.z<=.001) return 0.;
+    if (localBanks()) return bankDensity(p,h,true);
     vec2 q=(p.xz-f.midWind.zw)/f.midMotion.y+f.wind.zw;
     q=mat2(.831,-.556,.556,.831)*q;
     // Correlate the whole vertical column. Broad humidity opens holes in
@@ -662,7 +860,7 @@ LightPath lightDepth(vec3 p,float density,float jitter,vec3 lightDir,float coars
     float growth=f.quality.y>6. ? 1.77 : (f.quality.y>5. ? 1.96 : 2.55);
     for (int i=0;i<int(f.quality.y);i++) {
         float t=start+(.37+.26*jitter)*stepLen;
-        vec3 test=p+lightDir*t+cone[i]*t*.105;
+        vec3 test=p+lightDir*t+cone[min(i,6)]*t*.105;
         float above=altitude(test)-BASE;
         if (above>HEIGHT || above<0.) break;
         float sampleRho;
@@ -697,10 +895,10 @@ LightPath selfDepth(vec3 p,float rho,vec4 layer,vec3 lightDir,float jitter,bool 
         float ds=towers ? distScale*(3.*k*(k+1.)+1.) : stepLen;
         if (ds<=0.) break;
         float r=t+ds*(.27+.45*jitter);
-        vec3 a=p+(lightDir+.085*cone[i])*r;
+        vec3 a=p+(lightDir+.085*cone[min(i,6)])*r;
         float above=altitude(a)-layer.x;
         float h=above/layer.y;
-        float sampleRho=ac ? acDensity(a,h,towers && i<2 ? detail : 0.) : asDensity(a,h,0.);
+        float sampleRho=ac ? acDensity(a,h,towers && (i<2 || f.acShape.x>4.5) ? detail : 0.) : asDensity(a,h,0.);
         scatterStep(tau,s,sampleRho,layer.w,ds,t+.5*ds,above,invHeight,lightDir.y);
         t+=ds;
     }

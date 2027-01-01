@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://7a0pqhn8ermw"
+path="res://.godot/imported/hero_near.glsl-07541d2509b255d12b00d95d830ceab6.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/hero_near.glsl"
+dest_files=["res://.godot/imported/hero_near.glsl-07541d2509b255d12b00d95d830ceab6.res"]
+
+[params]
+

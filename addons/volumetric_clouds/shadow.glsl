@@ -2,6 +2,7 @@
 #version 450
 #define SKY_SAMPLING
 #define TOWER_SAMPLING
+#define HERO_SAMPLING
 #include "res://addons/volumetric_clouds/common.glslinc"
 layout(set=0,binding=4,rgba16f) uniform restrict writeonly image2D lightMap;
 
@@ -57,11 +58,27 @@ float projectedDepth(vec3 p,vec3 source,vec4 layer,int deck,bool outer) {
     float rise=layer.x-altitude(p);
     float nearT=layerDistance(p,source,rise);
     float farT=layerDistance(p,source,rise+layer.y);
+    bool localHero=deck==1 && f.acShape.x>=6.;
+    if (localHero) {
+        vec2 spanXZ=heroInterval(p,source,vec2(nearT,farT));
+        nearT=spanXZ.x;
+        farT=spanXZ.y;
+    }
+    bool bank=deck!=1 && localBanks();
+    if (bank) {
+        vec2 bounds=clippedBank(p,source,vec2(nearT,farT),deck==2);
+        nearT=bounds.x;
+        farT=bounds.y;
+    }
     float span=farT-nearT;
     if (span<=0.) return 0.;
     vec3 start=p+source*nearT;
     bool fine=f.quality.y>4.;
     int count=deck==0 ? (fine ? 18 : 10) : (deck==1 ? (fine ? 10 : 6) : 5);
+    // Share v4's condensation profile and moving detail with the camera.
+    // The atlas footprint is independent of the current camera zoom.
+    if (localHero) count=clamp(int(ceil(span/(outer ? .08 : .035))),1,192);
+    if (bank) count=clamp(int(ceil(span/.20)),1,64);
     float stride=span/float(count);
     float phase=.5;
 
@@ -76,7 +93,7 @@ float projectedDepth(vec3 p,vec3 source,vec4 layer,int deck,bool outer) {
     // Decide the sampling mode once for the whole cascade. Testing each
     // local curved span against this threshold would leave a visible seam.
     float estimate=layer.y*horizontal/max(.015,source.y);
-    if (estimate>float(count)*pitch) {
+    if (!bank && !localHero && estimate>float(count)*pitch) {
         int budget=deck==0 ? (fine ? 48 : 32) : (deck==1 ? (fine ? 80 : 52) : 16);
         if (outer) budget=min(budget,32);
         // Estimate the shared grazing pitch at the reference point. At

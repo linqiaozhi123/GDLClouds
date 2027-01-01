@@ -15,6 +15,10 @@ layout(set=0,binding=12) uniform sampler2D body3;
 layout(set=0,binding=14) uniform sampler2D beamTex;
 layout(set=0,binding=15) uniform sampler2D flashTex;
 layout(set=0,binding=17) uniform sampler2D shaftSums;
+layout(set=0,binding=18) uniform sampler2D waterHeights;
+layout(push_constant, std430) uniform WaterSettings {
+    vec4 grid;
+} waterSettings;
 
 // A stationary sky in equatorial space. The observer rotates under it.
 vec3 equatorial(vec3 d) {
@@ -419,27 +423,56 @@ vec4 reconstructClouds(vec2 uv) {
     return protectHighlights(c);
 }
 
-// Use the solar disc for visibility. The direction reflected by an individual
-// ripple can land in a patch of clear sky even when the sun is behind a ridge.
+// Trace from the water, not the camera. The height field uses the same
+// nonuniform grid as the shore. The angular margin softens the solar limb.
+float waterTerrainLight(vec3 p) {
+    vec2 scale=waterSettings.grid.xy;
+    vec2 origin=p.xz*1000.;
+    float light=1.;
+    float summit=waterSettings.grid.z;
+    float t=8.;
+    for (int i=0;i<80;i++) {
+        if (summit>0. && (SUN.y-.00465)*t>summit) break;
+        vec2 uv=.5+asinh((origin+SUN.xz*t)*scale.x)*scale.y;
+        if (any(greaterThan(abs(uv-.5),vec2(.5)))) break;
+        float height=textureLod(waterHeights,uv,0.).r;
+        float clearance=SUN.y-height/t;
+        light=min(light,smoothstep(-.00465,.00465,clearance));
+        if (light<=0.) break;
+        t=t*1.08+10.;
+    }
+    return light;
+}
+
 float waterSunVisibility(vec3 p) {
+    bool terrain=waterSettings.grid.x>0. && waterSettings.grid.y>0.;
     float z=dot(SUN,f.front.xyz);
     vec2 xy=vec2(dot(SUN,f.right.xyz)/f.right.w,-dot(SUN,f.up.xyz)/f.up.w);
     vec2 uv=.5+.5*xy/max(.01,z);
-    float frame=1.-smoothstep(.46,.50,max(abs(uv.x-.5),abs(uv.y-.5)));
-    float visible=0.;
-    if (frame>0. && z>0.) {
-        vec2 radius=.0014/(z*vec2(f.right.w,f.up.w));
-        for (int i=0;i<4;i++) {
-            vec2 tap=uv+radius*vec2((i&1)==0 ? -1. : 1.,i<2 ? -1. : 1.);
-            visible+=.25*(1.-step(1e-7,textureLod(sceneDepth,tap,0.).r));
+    float frame=z>0. ? 1.-smoothstep(.46,.50,max(abs(uv.x-.5),abs(uv.y-.5))) : 0.;
+    float light=1.;
+    if (!terrain) {
+        // Scenes without terrain data use the visible solar disc and fade
+        // low-angle glints as the sun leaves the frame.
+        light=smoothstep(.18,.45,SUN.y);
+        if (frame>0.) {
+            float visible=0.;
+            vec2 radius=.0014/(z*vec2(f.right.w,f.up.w));
+            for (int i=0;i<4;i++) {
+                vec2 tap=uv+radius*vec2((i&1)==0 ? -1. : 1.,i<2 ? -1. : 1.);
+                visible+=.25*(1.-step(1e-7,textureLod(sceneDepth,tap,0.).r));
+            }
+            light=mix(light,visible,frame);
         }
-        if (lowestBase()<FAR) visible*=sat(textureLod(clouds,uv,0.).a);
     }
-    // Off screen, avoid guessing whether a low sun clears the horizon.
-    float light=mix(smoothstep(.18,.45,SUN.y),visible,frame);
-    if (lowestBase()<FAR && SUN.y>.015)
-        light=min(light,cloudTransmission(readColumns(lightMap,projectColumn(p)),altitude(p)));
-    return light*(1.-stormCover());
+    if (lowestBase()<FAR) {
+        if (frame>0.) light*=mix(1.,sat(textureLod(clouds,uv,0.).a),frame);
+        if (SUN.y>.015)
+            light=min(light,cloudTransmission(readColumns(lightMap,projectColumn(p)),altitude(p)));
+    }
+    light*=1.-stormCover();
+    if (terrain && light>0.) light*=waterTerrainLight(p);
+    return light;
 }
 
 vec3 waterGlint(vec3 p,vec3 d,vec2 slope) {
@@ -447,8 +480,6 @@ vec3 waterGlint(vec3 p,vec3 d,vec2 slope) {
     // Slope required to reflect sunlight straight into the camera.
     vec2 target=(SUN.xz-d.xz)/(SUN.y-d.y);
     if (dot(target,target)>.16) return vec3(0.);
-    float light=waterSunVisibility(p);
-    if (light<=0.) return vec3(0.);
     // Filter subpixel waves into a broader, dimmer highlight at grazing angles.
     float footprintM=2000.*f.up.w*length(p-CAM)/(float(imageSize(scene).y)*max(.01,-d.y));
     float detail=1.-smoothstep(.25,2.5,footprintM);
@@ -458,6 +489,9 @@ vec3 waterGlint(vec3 p,vec3 d,vec2 slope) {
     vec2 delta=target-slope-vec2(.17,.23)*chop*mid-vec2(.19,.28)*fine*detail;
     float sharpness=mix(160.,390.,detail);
     float lobe=exp(-dot(delta,delta)*sharpness)*(sharpness/300.);
+    if (lobe<.0005) return vec3(0.);
+    float light=waterSunVisibility(p);
+    if (light<=0.) return vec3(0.);
     vec3 beam=vec3(1.);
     if (f.airModel.x>.5)
         beam=textureLod(beamTex,beamUV(0.,SUN.y,0.,textureSize(beamTex,0)),0.).rgb;

@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://cy8hub6sr4g4y"
+path="res://.godot/imported/hero_flow.glsl-1e32723887de346e2a82c555f578e80f.res"
+
+[deps]
+
+source_file="res://addons/volumetric_clouds/hero_flow.glsl"
+dest_files=["res://.godot/imported/hero_flow.glsl-1e32723887de346e2a82c555f578e80f.res"]
+
+[params]
+

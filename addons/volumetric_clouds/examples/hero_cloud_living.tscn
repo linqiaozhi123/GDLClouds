@@ -1,0 +1,19 @@
+[gd_scene format=3 uid="uid://dwenkt74howdp"]
+
+[ext_resource type="PackedScene" path="res://addons/volumetric_clouds/examples/hero_cloud_v2.tscn" id="1_v2"]
+[ext_resource type="Script" uid="uid://bufx26hb1bcbb" path="res://addons/volumetric_clouds/moon.gd" id="2_ksqha"]
+
+[sub_resource type="Resource" id="Resource_am8de"]
+script = ExtResource("2_ksqha")
+positioning = 1
+phase = 1
+
+[node name="LivingCloud" unique_id=86678764 instance=ExtResource("1_v2")]
+evolving = true
+
+[node name="Camera3D" parent="." index="0"]
+transform = Transform3D(0.97337925, 0.107603006, -0.20237191, 0, 0.8829477, 0.46947142, 0.22920033, -0.45697373, 0.85944295, -1.5258789e-05, 0, 0)
+
+[node name="VolumetricClouds" parent="." index="3"]
+quality = 2
+moons = Array[ExtResource("2_ksqha")]([SubResource("Resource_am8de")])

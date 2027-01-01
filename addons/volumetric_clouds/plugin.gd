@@ -5,7 +5,7 @@ const Clouds := preload("res://addons/volumetric_clouds/clouds.gd")
 const Inspector := preload("res://addons/volumetric_clouds/editor/inspector.gd")
 const Exporter := preload("res://addons/volumetric_clouds/editor/export.gd")
 const EXAMPLE := "res://addons/volumetric_clouds/examples/quick_start.tscn"
-enum Action { ADD, PREVIEW, SAVE, LOAD, EXAMPLE_SCENE, DAYLIGHT_SCENE }
+enum Action { ADD, PREVIEW, SAVE, LOAD, EXAMPLE_SCENE, DAYLIGHT_SCENE, CUMULUS_SCENE, FAST_SCENE, GROUP_SCENE }
 
 var _inspector: Inspector
 var _exporter: EditorExportPlugin
@@ -42,6 +42,9 @@ func _enter_tree() -> void:
 	popup.add_separator()
 	popup.add_item("打开示例场景", Action.EXAMPLE_SCENE)
 	popup.add_item("打开晴天云塔示例", Action.DAYLIGHT_SCENE)
+	popup.add_item("打开积云 v4 示例", Action.CUMULUS_SCENE)
+	popup.add_item("打开积云 v4 优化版", Action.FAST_SCENE)
+	popup.add_item("打开积云 v4 云群", Action.GROUP_SCENE)
 	popup.about_to_popup.connect(_refresh_menu)
 	popup.id_pressed.connect(_choose)
 	scene_changed.connect(_scene_changed)
@@ -105,6 +108,15 @@ func _refresh_menu() -> void:
 
 
 func _choose(id: int) -> void:
+	if id == Action.FAST_SCENE:
+		EditorInterface.open_scene_from_path("res://addons/volumetric_clouds/examples/hero_cloud_v4_fast.tscn")
+		return
+	if id == Action.GROUP_SCENE:
+		EditorInterface.open_scene_from_path("res://addons/volumetric_clouds/examples/hero_cloud_v4_group.tscn")
+		return
+	if id == Action.CUMULUS_SCENE:
+		EditorInterface.open_scene_from_path("res://addons/volumetric_clouds/examples/hero_cloud_v4.tscn")
+		return
 	if id == Action.DAYLIGHT_SCENE:
 		EditorInterface.open_scene_from_path("res://addons/volumetric_clouds/examples/daylight.tscn")
 		return

@@ -1,0 +1,10 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="PackedScene" path="res://addons/volumetric_clouds/examples/hero_cloud_v4_fast.tscn" id="1_fast"]
+
+[node name="HeroCloudV4Group" instance=ExtResource("1_fast")]
+
+[node name="VolumetricClouds" parent="." index="3"]
+v4_cloud_group = true
+cloud_scale = 0.81
+erosion = 1.23

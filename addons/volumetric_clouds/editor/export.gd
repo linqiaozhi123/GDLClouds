@@ -13,7 +13,8 @@ func _export_begin(_features: PackedStringArray, _debug: bool, _path: String, _f
 	for file in ["luna", "borealis"]:
 		var path := BASE + "celestial/" + str(file)
 		add_file(path + ".cloudpng", FileAccess.get_file_as_bytes(path + ".png"), false)
-	for noise in ["shape", "detail", "weather", "regions"]:
+	for noise in ["shape", "detail", "weather", "regions", "hero", "hero_v2", "hero_detail",
+			"hero_v3_model", "hero_v4_model", "hero_v4_group"]:
 		var path := BASE + "noise/" + str(noise) + ".bin"
 		var bytes := FileAccess.get_file_as_bytes(path)
 		if bytes.is_empty():

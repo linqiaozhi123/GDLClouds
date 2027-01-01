@@ -1,0 +1,49 @@
+[gd_scene load_steps=4 format=3]
+
+[ext_resource type="PackedScene" path="res://addons/volumetric_clouds/examples/hero_cloud_v3.tscn" id="1_cloud"]
+[ext_resource type="Script" path="res://addons/volumetric_clouds/examples/hero_cloud_v4.gd" id="2_solo"]
+
+[sub_resource type="Environment" id="Atmosphere"]
+resource_local_to_scene = true
+background_mode = 1
+background_color = Color(0.21, 0.44, 0.68, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.65, 0.8, 0.95, 1)
+ambient_light_energy = 0.65
+reflected_light_source = 2
+tonemap_mode = 3
+tonemap_white = 4.5
+glow_enabled = true
+glow_intensity = 0.05
+glow_bloom = 0.08
+glow_blend_mode = 0
+glow_hdr_threshold = 1.05
+adjustment_enabled = true
+adjustment_contrast = 1.04
+adjustment_saturation = 0.97
+
+[node name="HeroCloudV4" instance=ExtResource("1_cloud")]
+script = ExtResource("2_solo")
+evolving = false
+minimum_distance = 60.0
+
+[node name="WorldEnvironment" parent="." index="1"]
+environment = SubResource("Atmosphere")
+
+[node name="Sun" parent="." index="2"]
+light_color = Color(1, 0.74509805, 0.25490198, 1)
+
+[node name="VolumetricClouds" parent="." index="3"]
+baked_cloud_version = 3
+coverage = 0.0
+cloud_base = 180.0
+thickness = 560.0
+cloud_type = 0.54
+cloud_scale = 0.54
+extinction = 11.0
+altostratus = 0.0
+baked_cloud_surroundings = false
+ac_extinction = 29.0
+haze = 1.235
+brightness = 2.28
+cloud_diffusion = 1.19

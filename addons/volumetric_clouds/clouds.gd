@@ -10,6 +10,8 @@ const Weather := preload("res://addons/volumetric_clouds/weather.gd")
 const Astro := preload("res://addons/volumetric_clouds/astronomy.gd")
 const Moon := preload("res://addons/volumetric_clouds/moon.gd")
 const MAX_MOONS := 4
+# The v2 plume stores a more dilute liquid-water field, especially at its base.
+const HERO_V2_EXTINCTION_SCALE := 2.5
 enum Clock { MANUAL, LOCAL, SYSTEM, GAME }
 enum Site { BEIJING, MOSCOW, CUSTOM }
 enum Highlights { AUTO, OFF, ON }
@@ -34,6 +36,8 @@ enum Preset { DAY, GOLDEN_HOUR, SUNSET, STORM, CLOUD_SEA, ALTOCUMULUS, ALTOSTRAT
 @export_range(0., 1., .01) var cloud_sharpness := .55
 ## 固定镜头下交替更新两组云层像素，降低体积采样耗时。快速移动、穿云或切换天气时自动恢复完整采样。运动物体边缘可能滞后一帧。
 @export var interleaved_sampling := false
+## 按云层缓存向光源的透光率与漫射，随风移动，只补算移入的网格。三层全开启最多约 12.75 MiB。近景和日轮附近保留实时采样。关闭可对比逐点光照。
+@export var cache_light_paths := true
 
 @export_group("时间")
 ## 手动模式保留天气预设和原灯光逻辑。其余模式均以指定地点的太阳为准。
@@ -121,10 +125,21 @@ enum Preset { DAY, GOLDEN_HOUR, SUNSET, STORM, CLOUD_SEA, ALTOCUMULUS, ALTOSTRAT
 @export_range(0., 1., .001) var altocumulus := 0.
 ## 絮状和波状云集中在云片边缘，与成层漏隙相邻。波脊横跨风向，上方卷云沿风向拉成长带。堡状云建议厚度 1800–2600 米。
 @export_enum("自然混合", "絮状", "波状", "成层漏隙", "堡状") var ac_pattern := 0
+## 实验原型：用内置烘焙积云密度替代中云的程序化形态。云块形态不再参与生成，云底高度、厚度、密度仍有效；烘焙云固定在世界原点附近。
+@export var baked_cloud := false
+## 启用烘焙积云后选择内置体积。各版共用中云层的高度、厚度与消光。
+@export_enum("原型", "积云 v2", "积云 v3", "积云 v4") var baked_cloud_version := 0
+## 仅对积云 v4 生效。全部关闭可恢复原版采样。近场缓存仅在高及超高档启用，额外使用 2.5 MiB。
+## 分级光照降低间接光分辨率。精细距离场额外使用约 2.39 MiB，可减少空区的无效步进。
+@export_flags("远处低云分级", "近场遮光缓存", "分级光照更新", "精细距离场") var v4_optimizations := 0
+## 仅对积云 v4 生效。在同一个局部体积内加载三组造型不同的积云，保持相同的消光和演化控制。
+@export var v4_cloud_group := false
+## 仅用于 v2 示例。以两块有限的三维云体替代通用低云和高层云，仍可用各层云量独立关闭。
+@export var baked_cloud_surroundings := false
 ## 海平面以上的高积云底部高度。云层可重叠。
 @export_range(1500., 8000., 10., "suffix:m") var ac_base := 4400.
 @export_range(150., 2600., 10., "suffix:m") var ac_thickness := 410.
-## 高积云消光系数，增大后云块更厚实。
+## 高积云消光系数，增大后云块更厚实。积云 v2 及后续版本的实际消光系数为此值的 2.5 倍。
 @export_range(.1, 30., .1) var ac_extinction := 12.
 ## 调整波带和云块的水平尺度。
 @export_range(.3, 3., .01) var ac_scale := .68
@@ -223,6 +238,11 @@ enum Preset { DAY, GOLDEN_HOUR, SUNSET, STORM, CLOUD_SEA, ALTOCUMULUS, ALTOSTRAT
 ## 仅用于世界高度 Y=0 的不透明水平水面。普通地面请保持关闭。
 @export var sea_reflection := false
 
+# Optional terrain for sea-level glints. Heights in metres, grid.z is their upper
+# bound (0 if unknown). UV = 0.5 + asinh(world_xz * grid.x) * grid.y.
+var water_heights: Texture2D
+var water_grid := Vector3.ZERO
+
 var wind_offset := Vector2.ZERO
 var _last_offset := Vector2.ZERO
 var _ac_offset := Vector2.ZERO
@@ -236,6 +256,9 @@ var _sun_transform: Transform3D
 var _sun_color: Color
 var _sun_energy: float
 var _clock_seconds := 0.0
+# Absolute simulation time in seconds. Zero selects the original unmodified
+# volume. Independent of the astronomical clock and horizontal weather drift.
+var hero_time := 0.0
 var _sky_seconds := 0.0
 var _strike_time := -1.
 var _next_strike := 0.
@@ -779,11 +802,15 @@ func send_frame(effect: Effect, offset: Vector2, preview := false, preview_camer
 	var protect := cloud_highlights == Highlights.ON or (cloud_highlights == Highlights.AUTO
 			and (not env or env.tonemap_mode == Environment.TONE_MAPPER_LINEAR))
 	var exposure := maxf(.001, env.tonemap_exposure) if env else 1.
-	values.append_array(PackedFloat32Array([exposure if protect else 0., cloud_sharpness, tower_detail, float(interleaved_sampling)]))
+	# The turret detail channel is unused by baked shapes.
+	var detail := -1. if values[121] == 6. and baked_cloud_surroundings else tower_detail
+	values.append_array(PackedFloat32Array([exposure if protect else 0., cloud_sharpness, detail, float(interleaved_sampling)]))
 	values.append_array(PackedFloat32Array([float(atmosphere_mode == 0), sky_energy, rayleigh_density, mie_anisotropy]))
 	assert(values.size() == Effect.FRAME_SETTINGS)
 	values.append_array(_storm_frame(preview_camera if preview else _bound))
-	effect.configure(values, textures, cache_tower_light)
+	effect.configure(values, textures, cache_tower_light,
+			water_heights if sea_reflection else null, water_grid, cache_light_paths,
+			hero_time if values[121] >= 6. and values[111] > .001 else 0., v4_optimizations, v4_cloud_group)
 
 
 func frame_settings(offset: Vector2, textures: Array[Texture2D] = []) -> PackedFloat32Array:
@@ -840,13 +867,16 @@ func frame_settings(offset: Vector2, textures: Array[Texture2D] = []) -> PackedF
 	values.append_array(reflectors)
 	main_tint = main_tint / maxf(.001, main_tint.get_luminance())
 	var sunlight_rgb := _solar_tint(sun.y)
+	var hero_v2 := baked_cloud and baked_cloud_version >= 1
+	var ac_shift := Vector2.ZERO if hero_v2 else _ac_offset
 	values.append_array(PackedFloat32Array([
 		sun_diffraction, moon_diffraction, droplet_radius, cloud_forward,
 		main_tint.r, main_tint.g, main_tint.b, moonlight_strength,
-		ac_base*.001, ac_thickness*.001, altocumulus, ac_extinction,
+		ac_base*.001, ac_thickness*.001, altocumulus, ac_extinction * (HERO_V2_EXTINCTION_SCALE if hero_v2 else 1.),
 		as_base*.001, as_thickness*.001, altostratus, as_extinction,
-		ac_scale, as_scale, ac_wind, as_wind,
-		ac_pattern, cos(deg_to_rad(wind_angle)), sin(deg_to_rad(wind_angle)), 1000. / maxf(1., haze_height),
-		_ac_offset.x*.001, _ac_offset.y*.001, _as_offset.x*.001, _as_offset.y*.001,
+		ac_scale, as_scale, 0. if hero_v2 else ac_wind, as_wind,
+		5 + clampi(baked_cloud_version, 0, 3) if baked_cloud else ac_pattern,
+		cos(deg_to_rad(wind_angle)), sin(deg_to_rad(wind_angle)), 1000. / maxf(1., haze_height),
+		ac_shift.x*.001, ac_shift.y*.001, _as_offset.x*.001, _as_offset.y*.001,
 		sunlight_rgb.r, sunlight_rgb.g, sunlight_rgb.b, cloud_diffusion]))
 	return values
